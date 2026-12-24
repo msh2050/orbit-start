@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc::Sender;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 use windows::Win32::System::Time::DYNAMIC_TIME_ZONE_INFORMATION;
@@ -14,7 +14,7 @@ use crate::config::*;
 use crate::gfx::*;
 use crate::news::{self, NewsItem};
 use crate::sysinfo::{self, Stats};
-use crate::text::{find_folded, fold, TextField};
+use crate::text::{find_folded, fold, other_layout, TextField};
 use crate::units;
 use crate::wifi;
 use crate::wins::{self, Closed, Win};
@@ -80,6 +80,14 @@ trait PairOr {
 impl PairOr for Option<(String, Color)> {
     fn unwrap_or_default_pair(self, c: Color) -> (String, Color) {
         self.unwrap_or((String::new(), c))
+    }
+}
+
+fn grid_cols(width: f32) -> usize {
+    if width < 360.0 {
+        3
+    } else {
+        4
     }
 }
 
@@ -300,6 +308,13 @@ struct ResultItem {
     hl: (u32, u32),
 }
 
+impl ResultItem {
+    fn new(q: &str, title: String, sub: String, icon: Option<String>, glyph: &'static str, act: Act, section: &'static str) -> Self {
+        let hl = if q.is_empty() { (0, 0) } else { hl_of(&title, q) };
+        ResultItem { title, sub, icon, glyph, act, section, hl }
+    }
+}
+
 pub struct App {
     pub cfg: Config,
     /// The layout before the last preset, import or reset.
@@ -379,6 +394,12 @@ pub struct App {
     closed: Vec<Closed>,
     /// Every app window we know about, by handle, with its executable.
     seen: HashMap<isize, String>,
+    /// The most used apps that are not pinned.
+    frequent: Vec<String>,
+    /// When an app's use was last counted, by id.
+    counted: HashMap<String, Instant>,
+    counts_changed: bool,
+    started: Instant,
     /// Heights of dashboard cards from the previous frame.
     card_h: HashMap<(usize, usize, u8), f32>,
     /// Set when a frame discovered it needs to be drawn again.
@@ -478,6 +499,10 @@ impl App {
             result_y: Vec::new(),
             wins: Vec::new(),
             closed: Vec::new(),
+            frequent: Vec::new(),
+            counted: HashMap::new(),
+            counts_changed: false,
+            started: Instant::now(),
             seen: wins::enumerate().into_iter().map(|w| (w.hwnd, w.exe)).collect(),
             card_h: HashMap::new(),
             redraw: false,
@@ -493,6 +518,7 @@ impl App {
         }
         if let Some(exe) = wins::exe_of(hwnd) {
             self.closed.retain(|c| !c.exe.eq_ignore_ascii_case(&exe));
+            self.note_use(&exe);
             self.seen.insert(hwnd, exe);
         }
     }
@@ -515,8 +541,29 @@ impl App {
     }
 
     fn note_launch(&mut self, id: &str) {
-        *self.cfg.launches.entry(id.to_string()).or_insert(0) += 1;
+        let n = self.cfg.launches.entry(id.to_string()).or_insert(0);
+        *n += 1;
+        if *n >= 100 {
+            // Halve everything, so that habits of long ago fade.
+            self.cfg.launches.values_mut().for_each(|n| *n /= 2);
+            self.cfg.launches.retain(|_, n| *n > 0);
+        }
+        self.counted.insert(id.to_string(), Instant::now());
+        self.counts_changed = true;
         self.dirty = true;
+    }
+
+    /// Counts apps opened in other ways too: from the taskbar, the tray or
+    /// with a shortcut. At most once per half hour, as some open many windows,
+    /// and not right after signing in, when programs start by themselves.
+    fn note_use(&mut self, exe: &str) {
+        if self.demo || self.started.elapsed() < Duration::from_secs(120) {
+            return;
+        }
+        let Some(id) = self.apps.iter().find(|a| apps::is_app(&a.id, exe)).map(|a| a.id.clone()) else { return };
+        if self.counted.get(&id).is_none_or(|t| t.elapsed() >= Duration::from_secs(1800)) {
+            self.note_launch(&id);
+        }
     }
 
     /// Builds the tabs of the app groups widget: the most used apps, then
@@ -526,6 +573,14 @@ impl App {
         scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
         let mut groups = Vec::new();
         let top: Vec<String> = scored.iter().filter(|s| s.0 > 0.0).take(8).map(|s| self.apps[s.1].id.clone()).collect();
+        self.frequent = scored
+            .iter()
+            .filter(|s| s.0 > 0.0)
+            .map(|s| &self.apps[s.1].id)
+            .filter(|id| !self.is_pinned(id))
+            .take(9)
+            .cloned()
+            .collect();
         if !top.is_empty() {
             groups.push(Group { name: "Suggested".into(), apps: top, ws: None });
         }
@@ -832,6 +887,9 @@ impl App {
             downloads: self.has_widget(Widget::Folder),
             usage,
         }));
+        if std::mem::take(&mut self.counts_changed) {
+            self.rebuild_groups();
+        }
         // Search offers the open windows too.
         self.wins = wins::enumerate();
         for w in &self.wins {
@@ -1056,6 +1114,7 @@ impl App {
         } else {
             self.cfg.pinned.push(id.to_string());
         }
+        self.rebuild_groups();
         self.dirty = true;
     }
 
@@ -1127,10 +1186,7 @@ impl App {
         if q.is_empty() {
             return;
         }
-        let item = |title: String, sub: String, icon: Option<String>, glyph: &'static str, act: Act, section: &'static str| {
-            let hl = hl_of(&title, &q);
-            ResultItem { title, sub, icon, glyph, act, section, hl }
-        };
+        let item = |title, sub, icon, glyph, act, section| ResultItem::new(&q, title, sub, icon, glyph, act, section);
 
         // "> notepad file.txt" runs a command directly.
         if let Some(cmd) = raw.strip_prefix('>') {
@@ -1174,12 +1230,44 @@ impl App {
             self.results.push(item(raw.clone(), "Open this location".into(), Some(raw.clone()), G_FOLDER, Act::Open(raw.clone()), "Files"));
         }
 
+        if !self.search_local(&q, 0) {
+            // Nothing: perhaps the keyboard was set to the other language. Only
+            // clear matches count, since this is a guess.
+            let meant = other_layout(&raw).into_iter().find(|alt| self.search_local(&fold(alt), 300));
+            if let Some(alt) = meant {
+                self.push_web(alt);
+            }
+        }
+        self.push_web(raw);
+    }
+
+    fn push_web(&mut self, text: String) {
+        let title = format!("Search the web for \"{text}\"");
+        self.results.push(ResultItem::new("", title, "Opens in your browser".into(), None, G_GLOBE, Act::Web(text), "Web"));
+    }
+
+    /// The typed filter of a list, or what it means on the other keyboard if
+    /// only that finds something.
+    fn filter_text(&self, finds: impl Fn(&str) -> bool) -> String {
+        let raw = self.search.text.trim();
+        let q = fold(raw);
+        if q.is_empty() || finds(&q) {
+            return q;
+        }
+        other_layout(raw).iter().map(|a| fold(a)).find(|a| finds(a)).unwrap_or(q)
+    }
+
+    /// Adds everything on this PC that matches; false when nothing does. Apps
+    /// must score at least `min`.
+    fn search_local(&mut self, q: &str, min: i32) -> bool {
+        let before = self.results.len();
+        let item = |title, sub, icon, glyph, act, section| ResultItem::new(q, title, sub, icon, glyph, act, section);
         // Apps: text match first, then how much each app is actually used.
         let mut scored: Vec<(i32, usize)> = self
             .apps
             .iter()
             .enumerate()
-            .filter_map(|(i, a)| apps::score(&a.lname, &q).map(|s| (s + (self.usage_of(&a.id).min(60.0) * 3.0) as i32, i)))
+            .filter_map(|(i, a)| apps::score(&a.lname, q).filter(|s| *s >= min).map(|s| (s + (self.usage_of(&a.id).min(60.0) * 3.0) as i32, i)))
             .collect();
         scored.sort_by(|a, b| b.0.cmp(&a.0));
         for (_, i) in scored.into_iter().take(7) {
@@ -1194,8 +1282,9 @@ impl App {
                 .iter()
                 .enumerate()
                 .filter_map(|(i, w)| {
-                    let by_title = apps::score(&fold(&w.title), &q);
-                    by_title.max(apps::score(&fold(&wins::display_name(&w.exe)), &q)).map(|s| (s, i))
+                    let by_title = apps::score(&fold(&w.title), q);
+                    let best = by_title.max(apps::score(&fold(&wins::display_name(&w.exe)), q));
+                    best.filter(|s| *s >= min).map(|s| (s, i))
                 })
                 .collect();
             open.sort_by(|a, b| b.0.cmp(&a.0));
@@ -1207,7 +1296,7 @@ impl App {
             let mut pages: Vec<(i32, usize)> = SETTINGS_PAGES
                 .iter()
                 .enumerate()
-                .filter_map(|(i, p)| apps::score(&fold(p.0), &q).map(|s| (s, i)))
+                .filter_map(|(i, p)| apps::score(&fold(p.0), q).filter(|s| *s >= min).map(|s| (s, i)))
                 .collect();
             pages.sort_by(|a, b| b.0.cmp(&a.0));
             for (_, i) in pages.into_iter().take(4) {
@@ -1225,7 +1314,7 @@ impl App {
                 ("quit orbit start", "Quit Orbit Start", G_CLOSE, Cmd::Quit),
             ];
             for (key, title, glyph, cmd) in cmds {
-                if key.starts_with(&q) || key.split(' ').any(|w| w.starts_with(&q)) {
+                if key.starts_with(q) || key.split(' ').any(|w| w.starts_with(q)) {
                     self.results.push(item(title.into(), "Command".into(), None, glyph, Act::Cmd(cmd), "Commands"));
                 }
             }
@@ -1234,8 +1323,8 @@ impl App {
                 .files
                 .iter()
                 .enumerate()
-                .filter(|(_, f)| f.lname.contains(&q))
-                .map(|(i, f)| (if f.lname.starts_with(&q) { 1000 } else { 500 } - f.lname.len() as i32, i))
+                .filter(|(_, f)| f.lname.contains(q))
+                .map(|(i, f)| (if f.lname.starts_with(q) { 1000 } else { 500 } - f.lname.len() as i32, i))
                 .collect();
             files.sort_by(|a, b| b.0.cmp(&a.0));
             for (_, i) in files.into_iter().take(6) {
@@ -1244,9 +1333,7 @@ impl App {
                 self.results.push(item(f.name.clone(), folder, Some(f.path.clone()), G_DOC, Act::Open(f.path.clone()), "Files"));
             }
         }
-        let mut web = item(format!("Search the web for \"{raw}\""), "Opens in your browser".into(), None, G_GLOBE, Act::Web(raw), "Web");
-        web.hl = (0, 0);
-        self.results.push(web);
+        self.results.len() > before
     }
 
     // ----------------------------------------------------------------- input
@@ -2267,6 +2354,17 @@ impl App {
                 }
                 yy - y - 2.0
             }
+            Widget::Frequent => {
+                self.label(g, "Frequently used", x, y, width);
+                // Full rows: three of three or two of four.
+                let n = if grid_cols(width) == 3 { 9 } else { 8 };
+                let ids: Vec<String> = self.frequent.iter().take(n).cloned().collect();
+                if ids.is_empty() {
+                    g.text("The apps you open most will appear here", Rect::new(x, y + 26.0, width, 22.0), ts(13.5), t.dim.a(0.8));
+                    return 52.0;
+                }
+                24.0 + self.app_grid(g, &ids, x, y + 24.0, width)
+            }
             Widget::Pinned => {
                 let pins = self.cfg.pinned.clone();
                 if pins.is_empty() {
@@ -2278,20 +2376,7 @@ impl App {
                     );
                     return 24.0;
                 }
-                let cols = if width < 360.0 { 3usize } else { 4 };
-                let icon = self.cfg.icon_size;
-                let cw = width / cols as f32;
-                let ch = icon + 46.0;
-                for (i, id) in pins.iter().enumerate() {
-                    let name = self.apps.iter().find(|a| a.id == *id).map(|a| a.name.clone()).unwrap_or_default();
-                    let r = Rect::new(x + (i % cols) as f32 * cw, y + (i / cols) as f32 * ch, cw, ch - 6.0);
-                    if self.hit(r.inset(2.0), Act::App(id.clone())) {
-                        g.fill_rr(r.inset(2.0), 8.0, t.card.a(0.10));
-                    }
-                    self.draw_icon(g, id, Rect::new(r.x + (cw - icon) / 2.0, r.y + 9.0, icon, icon));
-                    g.text(&name, Rect::new(r.x + 6.0, r.y + icon + 13.0, cw - 12.0, 20.0), ts(13.0).center(), t.fg);
-                }
-                pins.len().div_ceil(cols) as f32 * ch - 6.0
+                self.app_grid(g, &pins, x, y, width)
             }
             Widget::Notes => {
                 self.label(g, "Notes", x, y, width);
@@ -2637,6 +2722,25 @@ impl App {
         }
     }
 
+    /// Icons with their names, in rows.
+    fn app_grid(&mut self, g: &mut Gfx, ids: &[String], x: f32, y: f32, width: f32) -> f32 {
+        let t = self.theme;
+        let cols = grid_cols(width);
+        let icon = self.cfg.icon_size;
+        let cw = width / cols as f32;
+        let ch = icon + 46.0;
+        for (i, id) in ids.iter().enumerate() {
+            let name = self.apps.iter().find(|a| a.id == *id).map(|a| a.name.clone()).unwrap_or_default();
+            let r = Rect::new(x + (i % cols) as f32 * cw, y + (i / cols) as f32 * ch, cw, ch - 6.0);
+            if self.hit(r.inset(2.0), Act::App(id.clone())) {
+                g.fill_rr(r.inset(2.0), 8.0, t.card.a(0.10));
+            }
+            self.draw_icon(g, id, Rect::new(r.x + (cw - icon) / 2.0, r.y + 9.0, icon, icon));
+            g.text(&name, Rect::new(r.x + 6.0, r.y + icon + 13.0, cw - 12.0, 20.0), ts(13.0).center(), t.fg);
+        }
+        ids.len().div_ceil(cols) as f32 * ch - 6.0
+    }
+
     /// Temperature text, coloured by how hot it is.
     fn temp_text(&self, t: Option<f32>) -> Option<(String, Color)> {
         let t = t?;
@@ -2839,7 +2943,7 @@ impl App {
 
     /// Cities whose name or country contains the search text, as indexes into CITIES.
     fn city_matches(&self) -> Vec<usize> {
-        let q = fold(self.search.text.trim());
+        let q = self.filter_text(|q| CITIES.iter().any(|c| fold(c.0).contains(q) || fold(c.1).contains(q)));
         CITIES
             .iter()
             .enumerate()
@@ -2955,7 +3059,7 @@ impl App {
             t.dim,
         );
         let head = 70.0;
-        let q = fold(self.search.text.trim());
+        let q = self.filter_text(|q| self.apps.iter().any(|a| a.lname.contains(q)));
         let list: Vec<(String, String)> = self
             .apps
             .iter()

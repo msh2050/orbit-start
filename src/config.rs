@@ -67,10 +67,11 @@ pub enum Widget {
     Boxes,
     /// Number of devices on the Wi-Fi network.
     Wifi,
+    Frequent,
 }
 
 impl Widget {
-    pub const ALL: [Widget; 18] = [
+    pub const ALL: [Widget; 19] = [
         Widget::Clock,
         Widget::Gauges,
         Widget::WorldClocks,
@@ -89,6 +90,7 @@ impl Widget {
         Widget::Folder,
         Widget::Boxes,
         Widget::Wifi,
+        Widget::Frequent,
     ];
     pub fn label(&self) -> &'static str {
         match self {
@@ -110,6 +112,7 @@ impl Widget {
             Widget::Folder => "Downloads folder",
             Widget::Boxes => "My groups (as boxes)",
             Widget::Wifi => "Wi-Fi devices",
+            Widget::Frequent => "Frequently used",
         }
     }
 }
@@ -281,7 +284,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Config {
-            version: 5,
+            version: 6,
             taskbar_style: TaskbarStyle::Default,
             hook_start_button: true,
             autostart: false,
@@ -304,7 +307,7 @@ impl Default for Config {
             clock_24h: false,
             renderer: "software".into(),
             pages: vec![
-                Page { widgets: vec![Widget::Clock, Widget::Gauges, Widget::Wifi, Widget::Pinned, Widget::Drives, Widget::Run] },
+                Page { widgets: vec![Widget::Clock, Widget::Gauges, Widget::Wifi, Widget::Pinned, Widget::Frequent, Widget::Drives, Widget::Run] },
                 Page { widgets: vec![Widget::Groups, Widget::Folder, Widget::News] },
                 Page { widgets: vec![Widget::WorldClocks, Widget::Calendar, Widget::Notes] },
                 Page { widgets: vec![Widget::Calculator, Widget::Recent, Widget::OpenWindows, Widget::Closed] },
@@ -486,6 +489,10 @@ impl Config {
             c.add_wifi_widget();
             c.version = 5;
         }
+        if c.version < 6 {
+            c.add_frequent_widget();
+            c.version = 6;
+        }
         c.sanitize();
         c
     }
@@ -503,6 +510,18 @@ impl Config {
         }
         if let Some(p) = self.pages.first_mut() {
             p.widgets.insert(0, Widget::Wifi);
+        }
+    }
+
+    /// Puts the frequently used apps below the pinned ones, or on top of the
+    /// first page.
+    fn add_frequent_widget(&mut self) {
+        if self.pages.iter().any(|p| p.widgets.contains(&Widget::Frequent)) {
+            return;
+        }
+        if let Some(p) = self.pages.first_mut() {
+            let at = p.widgets.iter().position(|w| *w == Widget::Pinned).map_or(0, |i| i + 1);
+            p.widgets.insert(at, Widget::Frequent);
         }
     }
 
@@ -773,7 +792,7 @@ mod tests {
         let json = "\u{feff}{\"version\":5,\"notes\":\"ملاحظة\",\"pages\":[{\"widgets\":[\"clock\",\"hologram\",\"notes\"]}]}";
         let c = Config::parse(json.as_bytes()).unwrap();
         assert_eq!(c.notes, "ملاحظة");
-        assert!(c.pages[0].widgets == [Widget::Clock, Widget::Notes]);
+        assert!(c.pages[0].widgets == [Widget::Frequent, Widget::Clock, Widget::Notes]);
         assert!(Config::parse(b"{\"notes\": \"cut of").is_none());
         assert!(Config::parse(b"").is_none());
     }
@@ -789,6 +808,16 @@ mod tests {
         c.add_wifi_widget();
         assert!(c.pages[0].widgets == [Widget::Notes]);
         assert!(c.pages[1].widgets == [Widget::Clock, Widget::Gauges, Widget::Wifi, Widget::News]);
+    }
+
+    #[test]
+    fn frequent_apps_join_the_first_page_once() {
+        let mut c = Config::default();
+        c.pages = vec![Page { widgets: vec![Widget::Clock, Widget::Pinned, Widget::Run] }, Page { widgets: vec![Widget::Notes] }];
+        c.add_frequent_widget();
+        c.add_frequent_widget();
+        assert!(c.pages[0].widgets == [Widget::Clock, Widget::Pinned, Widget::Frequent, Widget::Run]);
+        assert!(c.pages[1].widgets == [Widget::Notes]);
     }
 
     #[test]

@@ -39,6 +39,51 @@ pub fn fold(s: &str) -> String {
     out
 }
 
+/// The same key on an English and an Arabic (101) keyboard.
+const KEYS: [(char, char); 34] = [
+    ('`', 'ذ'), ('q', 'ض'), ('w', 'ص'), ('e', 'ث'), ('r', 'ق'), ('t', 'ف'), ('y', 'غ'), ('u', 'ع'), ('i', 'ه'),
+    ('o', 'خ'), ('p', 'ح'), ('[', 'ج'), (']', 'د'), ('a', 'ش'), ('s', 'س'), ('d', 'ي'), ('f', 'ب'), ('g', 'ل'),
+    ('h', 'ا'), ('j', 'ت'), ('k', 'ن'), ('l', 'م'), (';', 'ك'), ('\'', 'ط'), ('z', 'ئ'), ('x', 'ء'), ('c', 'ؤ'),
+    ('v', 'ر'), ('n', 'ى'), ('m', 'ة'), (',', 'و'), ('.', 'ز'), ('/', 'ظ'),
+    // With Shift held, as for a capital letter.
+    ('h', 'أ'),
+];
+const SHIFTED: [(char, char); 10] = [
+    ('y', 'إ'), ('n', 'آ'), ('q', 'َ'), ('w', 'ً'), ('e', 'ُ'), ('r', 'ٌ'), ('a', 'ِ'), ('s', 'ٍ'), ('x', 'ْ'), ('j', 'ـ'),
+];
+
+/// What the same keys would have typed on the other keyboard: "صخقي" is
+/// "word" typed while the keyboard was set to Arabic. Empty when the text
+/// mixes both or has no letters. The first guess is the likeliest.
+pub fn other_layout(s: &str) -> Vec<String> {
+    let arabic = |c: char| ('\u{0621}'..='\u{0652}').contains(&c);
+    let has_arabic = s.chars().any(arabic);
+    let has_english = s.chars().any(|c| c.is_ascii_alphabetic());
+    if has_arabic == has_english {
+        return Vec::new();
+    }
+    if has_english {
+        let to = |c: char| KEYS.iter().find(|k| k.0 == c).map(|k| k.1);
+        let mut out = String::new();
+        for c in s.chars().map(|c| c.to_ascii_lowercase()) {
+            match c {
+                // One key, two letters.
+                'b' => out.push_str("لا"),
+                _ => out.push(to(c).unwrap_or(c)),
+            }
+        }
+        return vec![out];
+    }
+    let to = |c: char| KEYS.iter().chain(&SHIFTED).find(|k| k.1 == c).map(|k| k.0).unwrap_or(c);
+    let english = |s: &str| s.chars().map(to).collect::<String>();
+    // The letters لا are either the B key or the keys G and H.
+    let mut out = vec![english(&s.replace("لا", "b"))];
+    if s.contains("لا") {
+        out.push(english(s));
+    }
+    out
+}
+
 /// UTF-16 range (start, length) of a folded query inside a title as displayed.
 pub fn find_folded(title: &str, q: &str) -> Option<(u32, u32)> {
     let mut folded = String::with_capacity(title.len());
@@ -157,6 +202,25 @@ mod tests {
         assert_eq!(find_folded("İx", "x"), Some((1, 1)));
         assert_eq!(find_folded("😀 note", "note"), Some((3, 4)));
         assert_eq!(find_folded("abc", "z"), None);
+    }
+
+    #[test]
+    fn wrong_keyboard_layout() {
+        let first = |s: &str| other_layout(s).into_iter().next().unwrap_or_default();
+        assert_eq!(first("صخقي"), "word");
+        assert_eq!(first("سىهح"), "snip");
+        assert_eq!(first("سعقبساشقن"), "surfshark");
+        assert_eq!(first("ًخقي"), "word", "typed with Shift");
+        assert_eq!(other_layout("لاخء"), ["box", "ghox"]);
+        assert_eq!(other_layout("لاخسف"), ["bost", "ghost"]);
+        assert_eq!(first("hgpshf"), "الحساب");
+        assert_eq!(first("VISUAL studio"), first("visual studio"));
+        for s in ["", "123", "word صخقي", "1+2"] {
+            assert!(other_layout(s).is_empty(), "{s}");
+        }
+        // There and back again for every letter.
+        let all = "the quick brown fox jumps over a lazy dog";
+        assert_eq!(first(&first(all)), all);
     }
 
     #[test]

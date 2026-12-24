@@ -52,7 +52,7 @@ Wi-Fi widget are off.
 | **Downloads** folder | **Recent files** |
 | **Open windows** | **Recently closed** apps, one click to reopen |
 | **News** from any RSS / Atom feed | **Workspaces**: open a set of apps in one click |
-| **Wi-Fi devices**: how many are on your network and their names; blinks when one joins or leaves | |
+| **Wi-Fi devices**: how many are on your network and their names; blinks when one joins or leaves | **Frequently used** apps that you have not pinned |
 
 ### App groups
 - A **Suggested** tab with the apps you use most, from the usage counts Windows
@@ -74,6 +74,9 @@ Wi-Fi widget are off.
 - **Unit conversion**: `10 km to miles`, `72 f in c`, `2 gb to mb`, `5 dunam to m2`.
 - **Arabic-aware**: أحمد is found by typing احمد, مكتبة by مكتبه, with or without
   vowel marks, and Arabic digits work in sums and conversions (`١٠ كم الى ميل`).
+- **Wrong keyboard language?** `صخقي` finds Word, and `hgpshf` finds الحساب: when
+  nothing matches, the same keys are tried on the other keyboard (English and
+  Arabic).
 - Grouped results with a large **Best match**, matching letters highlighted.
 - `> command` runs a command line · **Ctrl+Enter** runs an app as
   administrator · **Tab** jumps to the next group.
@@ -197,6 +200,8 @@ Windows launched it at sign-in.
   Turn the taskbar number off and remove the widget to stop it.
 - File search indexes **names only** in Desktop, Documents, Downloads, Pictures,
   Music and Videos, in memory. File contents are never read.
+- To find your most used apps, it counts how often each one is opened, by any way,
+  together with the counts Windows already keeps.
 - Settings, notes and launch counts stay in `%USERPROFILE%\.orbit-start`.
 
 ## Build from source
@@ -273,9 +278,11 @@ Stardock; Start11 was an inspiration for the feature set.
 - **بحث محسّن**: البرامج مرتبة حسب الاستخدام، صفحات إعدادات ويندوز، الملفات،
   العمليات الحسابية، وتشغيل أوامر بكتابة `>`. يفهم الهمزات والتاء المربوطة
   والتشكيل والأرقام العربية، ويحوّل الوحدات (`١٠ كم الى ميل`)، وينقلك إلى أي
-  نافذة مفتوحة بكتابة جزء من اسمها.
+  نافذة مفتوحة بكتابة جزء من اسمها. وإذا كتبت ولوحة المفاتيح على اللغة الخطأ
+  يفهم قصدك: `صخقي` تجد Word.
 - **شريط المهام**: تفتح من زر ويندوز و Ctrl+Esc وزر ابدأ، شكل مستدير أو جزر،
   وجزر صغيرة تعرض سرعة التنزيل والرفع والمعالج والذاكرة وأزرار المجلدات.
+- **الأكثر استخداماً**: البرامج التي تفتحها كثيراً ولم تثبّتها تظهر في الصفحة الأولى.
 - **أجهزة الواي فاي**: عدد الأجهزة المتصلة بشبكتك، في القائمة وعلى شريط المهام،
   مع أسمائها، ويومض الرقم عند اتصال جهاز أو خروجه.
 - **رسوم بيانية حية** للمعالج وكرت الشاشة والذاكرة و **ذاكرة كرت الشاشة (VRAM)** والشبكة، مع **حرارة كرت الشاشة**. لحرارة المعالج: ثبّت تعريف [PawnIO](https://pawnio.eu)، ثم نزّل `orbit-sensors-*.zip` من صفحة الإصدارات وشغّل `install-sensors.cmd` مرة واحدة.

@@ -392,6 +392,27 @@ pub fn usage() -> HashMap<String, f32> {
     out
 }
 
+/// Whether a running program is the app with this id. Ids are paths below a
+/// known folder ("{...}\\Surfshark\\Surfshark.exe"), package names, or names
+/// like "Microsoft.Office.WINWORD.EXE.15".
+pub fn is_app(id: &str, exe: &str) -> bool {
+    let id = id.strip_prefix("shell:AppsFolder\\").unwrap_or(id).to_lowercase();
+    let exe = exe.to_lowercase();
+    if let Some(rest) = exe.split_once("\\windowsapps\\").map(|p| p.1) {
+        // Name_1.2.3.0_x64__publisher\... belongs to Name_publisher!App.
+        let folder = rest.split('\\').next().unwrap_or("");
+        let (Some((name, _)), Some((_, publisher))) = (folder.split_once('_'), folder.rsplit_once('_')) else {
+            return false;
+        };
+        return id.strip_prefix(name).and_then(|r| r.strip_prefix('_')).and_then(|r| r.strip_prefix(publisher)).is_some_and(|r| r.starts_with('!'));
+    }
+    if let Some((_, tail)) = id.split_once('}') {
+        return tail.starts_with('\\') && exe.ends_with(tail);
+    }
+    let file = crate::wins::file_name(&exe);
+    id == exe || (id.starts_with("microsoft.office.") && id.contains(&format!(".{file}.")))
+}
+
 /// Sorts an app into a broad category by its name, or None.
 pub fn category(lname: &str) -> Option<&'static str> {
     const TABLE: [(&str, &[&str]); 5] = [
@@ -506,6 +527,21 @@ pub fn score(lname: &str, q: &str) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn programs_are_matched_to_apps() {
+        let id = |s: &str| format!("shell:AppsFolder\\{s}");
+        let surf = id("{6D809377-6AF0-444B-8957-A3773F02200E}\\Surfshark\\Surfshark.exe");
+        assert!(is_app(&surf, "C:\\Program Files\\Surfshark\\Surfshark.exe"));
+        assert!(!is_app(&surf, "C:\\Program Files\\Other\\NotSurfshark.exe"));
+        let snip = id("Microsoft.ScreenSketch_8wekyb3d8bbwe!App");
+        let store = "C:\\Program Files\\WindowsApps\\Microsoft.ScreenSketch_11.2_x64__8wekyb3d8bbwe\\SnippingTool\\SnippingTool.exe";
+        assert!(is_app(&snip, store));
+        assert!(!is_app(&id("Microsoft.ScreenSketchPro_8wekyb3d8bbwe!App"), store));
+        assert!(is_app(&id("Microsoft.Office.WINWORD.EXE.15"), "C:\\Office\\WINWORD.EXE"));
+        assert!(is_app(&id("D:\\Tools\\a.exe"), "d:\\tools\\A.exe"));
+        assert!(!is_app(&id("MSEdge"), "C:\\x\\windowsapps\\broken"));
+    }
 
     #[test]
     fn scoring() {
