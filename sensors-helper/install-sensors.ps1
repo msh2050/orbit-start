@@ -10,6 +10,28 @@ param([switch]$Uninstall)
 $ErrorActionPreference = "Stop"
 $taskName = "Orbit Start Sensors"
 $target = Join-Path $env:ProgramFiles "OrbitStart\Sensors"
+$data = Join-Path $env:ProgramData "OrbitStart"
+
+# rd removes a link itself and never what it points to.
+function Remove-DataFolder {
+    if (Test-Path -LiteralPath $data) { & $env:ComSpec /d /c rd /s /q "$data" }
+}
+
+# Everyone may create things in ProgramData. The helper runs as administrator,
+# so the folder it writes to must be one that only administrators can change:
+# otherwise a link placed there could send its writes somewhere else.
+function New-DataFolder {
+    Remove-DataFolder
+    $acl = New-Object Security.AccessControl.DirectorySecurity
+    $acl.SetSecurityDescriptorSddlForm("O:BAG:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)")
+    [IO.Directory]::CreateDirectory($data, $acl) | Out-Null
+    # If someone else got there first, the folder is theirs.
+    $made = Get-Item -LiteralPath $data -Force
+    $owner = $made.GetAccessControl().GetOwner([Security.Principal.SecurityIdentifier]).Value
+    if ($owner -ne "S-1-5-32-544" -or ($made.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Could not create a protected folder at $data"
+    }
+}
 
 # Ask for administrator rights once.
 $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -20,11 +42,9 @@ if (-not $admin) {
     exit
 }
 
-New-Item -ItemType Directory -Force (Join-Path $env:ProgramData "OrbitStart") | Out-Null
-Start-Transcript -Path (Join-Path $env:ProgramData "OrbitStart\install.log") -Force | Out-Null
 trap {
     Write-Host "Setup failed: $_" -ForegroundColor Red
-    Stop-Transcript | Out-Null
+    try { Stop-Transcript | Out-Null } catch { }
     Read-Host "Press Enter to close"
     exit 1
 }
@@ -38,11 +58,14 @@ Start-Sleep -Milliseconds 500
 
 if ($Uninstall) {
     Remove-Item $target -Recurse -Force -ErrorAction SilentlyContinue
-    Remove-Item (Join-Path $env:ProgramData "OrbitStart") -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-DataFolder
     Write-Host "Orbit Start sensor helper removed." -ForegroundColor Green
     Start-Sleep 3
     exit
 }
+
+New-DataFolder
+Start-Transcript -Path (Join-Path $data "install.log") -Force | Out-Null
 
 # Files: next to this script (release download) or in ..\target\sensors (source build).
 $source = @("$PSScriptRoot\sensors", "$PSScriptRoot\..\target\sensors") | Where-Object { Test-Path "$_\orbit-sensors.exe" } | Select-Object -First 1
@@ -50,7 +73,6 @@ if (-not $source) { Write-Host "orbit-sensors.exe not found. Build it first with
 
 New-Item -ItemType Directory -Force $target | Out-Null
 Copy-Item "$source\*" $target -Recurse -Force
-New-Item -ItemType Directory -Force (Join-Path $env:ProgramData "OrbitStart") | Out-Null
 
 $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 $action = New-ScheduledTaskAction -Execute (Join-Path $target "orbit-sensors.exe")
@@ -61,7 +83,7 @@ Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Pr
 Start-ScheduledTask -TaskName $taskName
 
 Start-Sleep 4
-$file = Join-Path $env:ProgramData "OrbitStart\sensors.txt"
+$file = Join-Path $data "sensors.txt"
 if (Test-Path $file) {
     Write-Host "Installed. Current reading:" -ForegroundColor Green
     Get-Content $file
