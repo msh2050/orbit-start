@@ -1230,13 +1230,28 @@ impl App {
             self.results.push(item(raw.clone(), "Open this location".into(), Some(raw.clone()), G_FOLDER, Act::Open(raw.clone()), "Files"));
         }
 
-        if !self.search_local(&q, 0) {
-            // Nothing: perhaps the keyboard was set to the other language. Only
-            // clear matches count, since this is a guess.
-            let meant = other_layout(&raw).into_iter().find(|alt| self.search_local(&fold(alt), 300));
-            if let Some(alt) = meant {
-                self.push_web(alt);
+        // No app: perhaps the keyboard was set to the other language. That is a
+        // guess, so when files or windows do match what was typed, only an app
+        // with a word that starts this way counts.
+        let app = self.search_apps(&q, 0);
+        let others = if app { Vec::new() } else { other_layout(&raw) };
+        let mut meant = None;
+        if q.chars().count() >= 3 {
+            meant = others.iter().find(|o| self.search_apps(&fold(o), 510));
+        }
+        if !self.search_rest(&q, 0) && !app {
+            if let Some(o) = meant {
+                self.search_rest(&fold(o), 300);
+            } else {
+                meant = others.iter().find(|o| {
+                    let o = fold(o);
+                    let app = self.search_apps(&o, 300);
+                    self.search_rest(&o, 300) || app
+                });
             }
+        }
+        if let Some(o) = meant {
+            self.push_web(o.clone());
         }
         self.push_web(raw);
     }
@@ -1257,9 +1272,8 @@ impl App {
         other_layout(raw).iter().map(|a| fold(a)).find(|a| finds(a)).unwrap_or(q)
     }
 
-    /// Adds everything on this PC that matches; false when nothing does. Apps
-    /// must score at least `min`.
-    fn search_local(&mut self, q: &str, min: i32) -> bool {
+    /// Adds the apps that score at least `min`; false when there are none.
+    fn search_apps(&mut self, q: &str, min: i32) -> bool {
         let before = self.results.len();
         let item = |title, sub, icon, glyph, act, section| ResultItem::new(q, title, sub, icon, glyph, act, section);
         // Apps: text match first, then how much each app is actually used.
@@ -1274,7 +1288,13 @@ impl App {
             let a = &self.apps[i];
             self.results.push(item(a.name.clone(), String::new(), Some(a.id.clone()), G_APPS, Act::App(a.id.clone()), "Apps"));
         }
+        self.results.len() > before
+    }
 
+    /// Adds open windows, settings, commands and files; false when none match.
+    fn search_rest(&mut self, q: &str, min: i32) -> bool {
+        let before = self.results.len();
+        let item = |title, sub, icon, glyph, act, section| ResultItem::new(q, title, sub, icon, glyph, act, section);
         if q.chars().count() >= 2 {
             // Windows that are already open, by title or program name.
             let mut open: Vec<(i32, usize)> = self

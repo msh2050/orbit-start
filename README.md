@@ -75,7 +75,7 @@ Wi-Fi widget are off.
 - **Arabic-aware**: أحمد is found by typing احمد, مكتبة by مكتبه, with or without
   vowel marks, and Arabic digits work in sums and conversions (`١٠ كم الى ميل`).
 - **Wrong keyboard language?** `صخقي` finds Word, and `hgpshf` finds الحساب: when
-  nothing matches, the same keys are tried on the other keyboard (English and
+  no app matches, the same keys are tried on the other keyboard (English and
   Arabic).
 - Grouped results with a large **Best match**, matching letters highlighted.
 - `> command` runs a command line · **Ctrl+Enter** runs an app as
