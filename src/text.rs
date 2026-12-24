@@ -48,8 +48,10 @@ const KEYS: [(char, char); 34] = [
     // With Shift held, as for a capital letter.
     ('h', 'أ'),
 ];
-const SHIFTED: [(char, char); 10] = [
+const SHIFTED: [(char, char); 22] = [
     ('y', 'إ'), ('n', 'آ'), ('q', 'َ'), ('w', 'ً'), ('e', 'ُ'), ('r', 'ٌ'), ('a', 'ِ'), ('s', 'ٍ'), ('x', 'ْ'), ('j', 'ـ'),
+    ('u', '\u{2018}'), ('i', '÷'), ('o', '×'), ('p', '؛'), ('d', ']'), ('f', '['), ('k', '،'), ('l', '/'), ('z', '~'),
+    ('c', '}'), ('v', '{'), ('m', '\u{2019}'),
 ];
 
 /// What the same keys would have typed on the other keyboard: "صخقي" is
@@ -76,6 +78,8 @@ pub fn other_layout(s: &str) -> Vec<String> {
     }
     let to = |c: char| KEYS.iter().chain(&SHIFTED).find(|k| k.1 == c).map(|k| k.0).unwrap_or(c);
     let english = |s: &str| s.chars().map(to).collect::<String>();
+    // With Shift, three keys type two letters.
+    let s = &s.replace("لإ", "t").replace("لأ", "g").replace("لآ", "b");
     // The letters لا are either the B key or the keys G and H.
     let mut out = vec![english(&s.replace("لا", "b"))];
     if s.contains("لا") {
@@ -211,6 +215,9 @@ mod tests {
         assert_eq!(first("سىهح"), "snip");
         assert_eq!(first("سعقبساشقن"), "surfshark");
         assert_eq!(first("ًخقي"), "word", "typed with Shift");
+        for (typed, meant) in [("لإثمثلقشة", "telegram"), ("؛شهىف", "paint"), ("}شمؤ", "calc"), ("]خؤنثق", "docker"), ("لأهف", "git"), ("×عفمخخن", "outlook")] {
+            assert_eq!(first(typed), meant);
+        }
         assert_eq!(other_layout("لاخء"), ["box", "ghox"]);
         assert_eq!(other_layout("لاخسف"), ["bost", "ghost"]);
         assert_eq!(first("hgpshf"), "الحساب");

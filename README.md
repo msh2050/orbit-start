@@ -200,8 +200,8 @@ Windows launched it at sign-in.
   Turn the taskbar number off and remove the widget to stop it.
 - File search indexes **names only** in Desktop, Documents, Downloads, Pictures,
   Music and Videos, in memory. File contents are never read.
-- To find your most used apps, it counts how often each one is opened, by any way,
-  together with the counts Windows already keeps.
+- To find your most used apps, it uses the counts Windows already keeps and its own,
+  which include apps opened outside the menu where it can recognise them.
 - Settings, notes and launch counts stay in `%USERPROFILE%\.orbit-start`.
 
 ## Build from source
