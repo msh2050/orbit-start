@@ -4,11 +4,15 @@
 struct P<'a> {
     s: &'a [u8],
     i: usize,
+    depth: u32,
 }
+
+/// Nesting beyond this is not a calculation, and would exhaust the stack.
+const MAX_DEPTH: u32 = 100;
 
 impl<'a> P<'a> {
     fn ws(&mut self) {
-        while self.i < self.s.len() && (self.s[self.i] == b' ' || self.s[self.i] == b',') {
+        while self.i < self.s.len() && self.s[self.i] == b' ' {
             self.i += 1;
         }
     }
@@ -54,7 +58,14 @@ impl<'a> P<'a> {
             }
         }
     }
+    /// Every nested part of an expression passes through here.
     fn unary(&mut self) -> Option<f64> {
+        self.depth += 1;
+        let v = if self.depth > MAX_DEPTH { None } else { self.signed() };
+        self.depth -= 1;
+        v
+    }
+    fn signed(&mut self) -> Option<f64> {
         if self.eat(b'-') {
             return Some(-self.unary()?);
         }
@@ -120,9 +131,36 @@ impl<'a> P<'a> {
     }
 }
 
+/// Arabic digits and × ÷ as ASCII, without thousands separators. A comma only
+/// counts as one before exactly three digits: "3,5" may mean three and a half,
+/// so it is left in place and rejected rather than read as 35.
+fn plain(s: &str) -> String {
+    let c: Vec<char> = s
+        .chars()
+        .map(|c| match crate::text::ascii_digit(c) {
+            '×' => '*',
+            '÷' => '/',
+            '−' => '-',
+            c => c,
+        })
+        .collect();
+    let digit = |i: usize| c.get(i).is_some_and(|c| c.is_ascii_digit());
+    (0..c.len())
+        .filter(|&i| {
+            let thousands = c[i] == ','
+                && i > 0
+                && digit(i - 1)
+                && (1..=3).all(|k| digit(i + k))
+                && !digit(i + 4);
+            !thousands
+        })
+        .map(|i| c[i])
+        .collect()
+}
+
 pub fn eval(s: &str) -> Option<f64> {
-    let cleaned = s.replace('×', "*").replace('÷', "/");
-    let mut p = P { s: cleaned.as_bytes(), i: 0 };
+    let cleaned = plain(s);
+    let mut p = P { s: cleaned.as_bytes(), i: 0, depth: 0 };
     let v = p.expr()?;
     if p.peek().is_some() {
         return None;
@@ -174,7 +212,20 @@ mod tests {
         assert_eq!(eval("200*15%"), Some(30.0));
         assert_eq!(eval("sqrt(16)+abs(-2)"), Some(6.0));
         assert_eq!(eval("2+"), None);
+        assert_eq!(eval("1,234,567*2"), Some(2469134.0));
+        assert_eq!(eval("1,200+350"), Some(1550.0));
+        assert_eq!(eval("3,5*2"), None);
+        assert_eq!(eval("٢٥٪ * ٨٠"), Some(20.0));
+        assert_eq!(eval("٣٫٥×٢"), Some(7.0));
         assert_eq!(eval("hello"), None);
+    }
+
+    #[test]
+    fn absurd_nesting_is_refused() {
+        for part in ["(", "-", "2^", "sqrt("] {
+            assert_eq!(eval(&(part.repeat(100_000) + "1")), None, "{part}");
+        }
+        assert_eq!(eval(&format!("{}1{}", "(".repeat(40), ")".repeat(40))), Some(1.0));
     }
 
     #[test]

@@ -4,7 +4,7 @@
 
 **A fast, lightweight and fully customizable Start menu for Windows 11, written in Rust.**
 
-One ~650 KB executable · no installer · no runtime · nothing injected into Explorer
+One ~880 KB executable · no installer · no runtime · nothing injected into Explorer
 
 [Download](../../releases/latest) · [Features](#features) · [Screenshots](#screenshots) · [Build](#build-from-source) · [العربية](#بالعربية)
 
@@ -24,7 +24,8 @@ everything about how it looks.
 
 It is drawn directly with Direct2D and DirectComposition, with no web view and
 no UI framework, so it stays small: about **35 MB of memory while closed**
-(2 MB of it resident) and **no CPU at all** when the taskbar extras are off.
+(2 MB of it resident) and **no CPU at all** when the taskbar extras and the
+Wi-Fi widget are off.
 
 ## Features
 
@@ -38,6 +39,7 @@ no UI framework, so it stays small: about **35 MB of memory while closed**
   four screen positions · a short open animation.
 - **Layout gallery** with ready-made looks, plus **export / import** of your
   layout as a JSON file to share it (notes and pinned apps are never exported).
+  Tried a look and want yours back? Press *Undo the last layout change*.
 
 ### Widgets
 | | |
@@ -50,6 +52,7 @@ no UI framework, so it stays small: about **35 MB of memory while closed**
 | **Downloads** folder | **Recent files** |
 | **Open windows** | **Recently closed** apps, one click to reopen |
 | **News** from any RSS / Atom feed | **Workspaces**: open a set of apps in one click |
+| **Wi-Fi devices**: how many are on your network and their names; blinks when one joins or leaves | |
 
 ### App groups
 - A **Suggested** tab with the apps you use most, from the usage counts Windows
@@ -67,6 +70,10 @@ no UI framework, so it stays small: about **35 MB of memory while closed**
 - Apps (ranked by how much you use them), **30 Windows Settings pages**, files
   and folders in your main folders, power commands, **inline maths**, web
   addresses and paths.
+- **Open windows**: type part of a title or program name to switch to it.
+- **Unit conversion**: `10 km to miles`, `72 f in c`, `2 gb to mb`, `5 dunam to m2`.
+- **Arabic-aware**: أحمد is found by typing احمد, مكتبة by مكتبه, with or without
+  vowel marks, and Arabic digits work in sums and conversions (`١٠ كم الى ميل`).
 - Grouped results with a large **Best match**, matching letters highlighted.
 - `> command` runs a command line · **Ctrl+Enter** runs an app as
   administrator · **Tab** jumps to the next group.
@@ -79,6 +86,11 @@ no UI framework, so it stays small: about **35 MB of memory while closed**
   CPU, GPU and memory with icons, mini graphs of the last minute and CPU / GPU
   temperatures (click for Task Manager), plus quick buttons for Downloads,
   Documents and your user folder. They hide during full-screen apps.
+- **Wi-Fi devices** in an island of their own: the number blinks green when a
+  device joins and orange when one leaves. Click it for the router's page. New
+  devices show within about half a minute; one that left is dropped after two
+  and a half minutes, so sleeping phones do not blink all day. Devices wired to
+  the same router are counted too.
 
 ## Screenshots
 
@@ -144,6 +156,10 @@ Everything in the Customize screen is saved to
 | `web_search` | Search address; `{}` is replaced by the query |
 | `renderer` | `software` (default, lowest memory) or `gpu` |
 
+The file can be edited while Orbit Start runs: it is read again the next time the
+menu opens. If it cannot be understood, it is kept as `config.json.bad` and the
+last good settings (`config.last-good.json`) are used.
+
 `log.txt` in the same folder records each start, which helps to check that
 Windows launched it at sign-in.
 
@@ -175,6 +191,10 @@ Windows launched it at sign-in.
 - The only network requests it makes are: downloading the news feed you
   configure (through Windows' own downloader), and opening the web search or
   links you click, in your browser.
+- To count Wi-Fi devices it sends tiny packets and pings to addresses on your own
+  network only, and asks the router for the names of the devices found. It never
+  signs in to the router; the count and the names stay on this PC.
+  Turn the taskbar number off and remove the widget to stop it.
 - File search indexes **names only** in Desktop, Documents, Downloads, Pictures,
   Music and Videos, in memory. File contents are never read.
 - Settings, notes and launch counts stay in `%USERPROFILE%\.orbit-start`.
@@ -210,8 +230,10 @@ focus is lost), `--no-hook` (leave the Windows key alone), `--no-island`,
 | `wins.rs` | Open windows and recently closed apps |
 | `sysinfo.rs` | CPU, memory, GPU, network, drives, clocks, account, autostart |
 | `config.rs` | Settings, themes, layout gallery, export format |
+| `wifi.rs` | Counting the devices on the Wi-Fi network |
 | `news.rs` | RSS / Atom reader |
-| `calc.rs`, `text.rs` | Expression evaluator, text editing |
+| `calc.rs`, `units.rs` | Expression evaluator, unit conversion |
+| `text.rs` | Text editing, letter folding for search |
 
 ## Limitations
 
@@ -235,7 +257,7 @@ Stardock; Start11 was an inspiration for the feature set.
 ## بالعربية
 
 **Orbit Start** قائمة ابدأ بديلة لويندوز 11، سريعة وخفيفة وقابلة للتخصيص بالكامل،
-مكتوبة بلغة Rust. ملف تنفيذي واحد بحجم ~650 كيلوبايت، بدون تثبيت، ولا يُحقن أي
+مكتوبة بلغة Rust. ملف تنفيذي واحد بحجم ~880 كيلوبايت، بدون تثبيت، ولا يُحقن أي
 شيء في مستكشف ويندوز.
 
 **أهم الميزات**
@@ -249,9 +271,13 @@ Stardock; Start11 was an inspiration for the feature set.
 - **مجموعات البرامج**: تبويب "مقترح" حسب استخدامك الفعلي، وتبويبات تلقائية
   حسب النوع، و**مجموعاتك الخاصة**: اضغط **+** واكتب الاسم واختر البرامج.
 - **بحث محسّن**: البرامج مرتبة حسب الاستخدام، صفحات إعدادات ويندوز، الملفات،
-  العمليات الحسابية، وتشغيل أوامر بكتابة `>`.
+  العمليات الحسابية، وتشغيل أوامر بكتابة `>`. يفهم الهمزات والتاء المربوطة
+  والتشكيل والأرقام العربية، ويحوّل الوحدات (`١٠ كم الى ميل`)، وينقلك إلى أي
+  نافذة مفتوحة بكتابة جزء من اسمها.
 - **شريط المهام**: تفتح من زر ويندوز و Ctrl+Esc وزر ابدأ، شكل مستدير أو جزر،
   وجزر صغيرة تعرض سرعة التنزيل والرفع والمعالج والذاكرة وأزرار المجلدات.
+- **أجهزة الواي فاي**: عدد الأجهزة المتصلة بشبكتك، في القائمة وعلى شريط المهام،
+  مع أسمائها، ويومض الرقم عند اتصال جهاز أو خروجه.
 - **رسوم بيانية حية** للمعالج وكرت الشاشة والذاكرة و **ذاكرة كرت الشاشة (VRAM)** والشبكة، مع **حرارة كرت الشاشة**. لحرارة المعالج: ثبّت تعريف [PawnIO](https://pawnio.eu)، ثم نزّل `orbit-sensors-*.zip` من صفحة الإصدارات وشغّل `install-sensors.cmd` مرة واحدة.
 - **الساعات العالمية**: اضغط على الساعات لاختيار المدن (80 مدينة منها كندا والدول العربية)، أو من Customize ← World clocks.
 - استهلاك منخفض: نحو 35 ميغابايت وهي مغلقة، وبدون أي استهلاك للمعالج.

@@ -2,6 +2,7 @@
 //! downloader, so there is no HTTP or TLS stack compiled into the app.
 
 use windows::core::*;
+use windows::Win32::Globalization::{MultiByteToWideChar, MULTI_BYTE_TO_WIDE_CHAR_FLAGS};
 use windows::Win32::System::Com::Urlmon::URLDownloadToCacheFileW;
 
 use crate::sysinfo::days_from_civil;
@@ -16,7 +17,7 @@ pub struct NewsItem {
 }
 
 pub fn fetch(url: &str) -> Vec<NewsItem> {
-    if !(url.starts_with("https://") || url.starts_with("http://")) {
+    if !is_web(url) {
         return Vec::new();
     }
     let mut path = [0u16; 1024];
@@ -27,9 +28,45 @@ pub fn fetch(url: &str) -> Vec<NewsItem> {
     let len = path.iter().position(|&c| c == 0).unwrap_or(0);
     let file = String::from_utf16_lossy(&path[..len]);
     match std::fs::read(file) {
-        Ok(bytes) => parse(&String::from_utf8_lossy(&bytes)),
+        Ok(bytes) => parse(&to_text(&bytes)),
         Err(_) => Vec::new(),
     }
+}
+
+/// Feed bytes as text, following the byte order mark or the encoding named in
+/// the XML declaration. Many older Arabic feeds use windows-1256.
+fn to_text(b: &[u8]) -> String {
+    let utf16 = |b: &[u8], unit: fn([u8; 2]) -> u16| {
+        String::from_utf16_lossy(&b.chunks_exact(2).map(|p| unit([p[0], p[1]])).collect::<Vec<_>>())
+    };
+    match b {
+        [0xff, 0xfe, rest @ ..] => return utf16(rest, u16::from_le_bytes),
+        [0xfe, 0xff, rest @ ..] => return utf16(rest, u16::from_be_bytes),
+        _ => {}
+    }
+    let head = String::from_utf8_lossy(&b[..b.len().min(200)]).to_ascii_lowercase();
+    let name = head.split("encoding=").nth(1).and_then(|s| s.split(['"', '\'']).nth(1)).unwrap_or("");
+    let page = match name {
+        "iso-8859-1" | "latin1" => 1252,
+        "iso-8859-6" => 28596,
+        _ => name.strip_prefix("windows-").and_then(|n| n.parse::<u32>().ok()).filter(|n| (1250..=1258).contains(n)).unwrap_or(0),
+    };
+    if page != 0 {
+        unsafe {
+            let n = MultiByteToWideChar(page, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), b, None);
+            if n > 0 {
+                let mut out = vec![0u16; n as usize];
+                let n = MultiByteToWideChar(page, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), b, Some(&mut out));
+                return String::from_utf16_lossy(&out[..(n.max(0) as usize).min(out.len())]);
+            }
+        }
+    }
+    String::from_utf8_lossy(b).into_owned()
+}
+
+/// Feeds come from outside, so only plain web links may be opened from them.
+pub fn is_web(url: &str) -> bool {
+    url.starts_with("https://") || url.starts_with("http://")
 }
 
 pub fn parse(xml: &str) -> Vec<NewsItem> {
@@ -49,7 +86,7 @@ pub fn parse(xml: &str) -> Vec<NewsItem> {
         let summary = clean(
             &tag(item, "description").or_else(|| tag(item, "summary")).or_else(|| tag(item, "content")).unwrap_or_default(),
         );
-        let link = tag(item, "link").map(|l| clean(&l)).filter(|l| l.starts_with("http")).or_else(|| attr(item, "link", "href"));
+        let link = tag(item, "link").map(|l| clean(&l)).filter(|l| is_web(l)).or_else(|| atom_link(item));
         let date = tag(item, "pubDate").or_else(|| tag(item, "updated")).or_else(|| tag(item, "published"));
         out.push(NewsItem {
             title,
@@ -88,13 +125,24 @@ fn tag(s: &str, name: &str) -> Option<String> {
     }
 }
 
-fn attr(s: &str, name: &str, attr: &str) -> Option<String> {
-    let i = s.find(&format!("<{name} "))?;
-    let t = &s[i..];
-    let t = &t[..t.find('>')?];
-    let a = t.find(&format!("{attr}=\""))? + attr.len() + 2;
-    let e = t[a..].find('"')?;
-    Some(t[a..a + e].to_string())
+/// Value of an attribute inside one tag, in either kind of quotes.
+fn attr(tag: &str, name: &str) -> Option<String> {
+    [('"', format!(" {name}=\"")), ('\'', format!(" {name}='"))].into_iter().find_map(|(quote, open)| {
+        let a = tag.find(&open)? + open.len();
+        let e = tag[a..].find(quote)?;
+        Some(decode(&tag[a..a + e]))
+    })
+}
+
+/// The address of an Atom entry: its "alternate" link, which is also what a
+/// link without `rel` means. Others point at the feed, comments or media.
+fn atom_link(item: &str) -> Option<String> {
+    item.split("<link ").skip(1).find_map(|t| {
+        // Keep the space that `attr` looks for before the first name.
+        let t = format!(" {}", &t[..t.find('>')?]);
+        let rel = attr(&t, "rel");
+        attr(&t, "href").filter(|h| is_web(h) && rel.is_none_or(|r| r == "alternate"))
+    })
 }
 
 /// Strips CDATA wrappers, markup and entities, and collapses whitespace.
@@ -126,7 +174,9 @@ fn decode(s: &str) -> String {
     while let Some(i) = rest.find('&') {
         out.push_str(&rest[..i]);
         rest = &rest[i..];
-        let Some(semi) = rest[..rest.len().min(12)].find(';') else {
+        // Look at bytes, not a string slice: 12 bytes can end inside a letter
+        // such as '–', and ';' is ASCII so its byte position is safe to cut at.
+        let Some(semi) = rest.bytes().take(12).position(|b| b == b';') else {
             out.push('&');
             rest = &rest[1..];
             continue;
@@ -166,7 +216,7 @@ fn parse_date(s: &str) -> Option<i64> {
     if b.len() >= 19 && b[4] == b'-' && b[10] == b'T' {
         let n = |a: usize, z: usize| s.get(a..z)?.parse::<i64>().ok();
         let secs = days_from_civil(n(0, 4)?, n(5, 7)?, n(8, 10)?) * 86400 + n(11, 13)? * 3600 + n(14, 16)? * 60 + n(17, 19)?;
-        return Some(secs - iso_offset(&s[19..]));
+        return Some(secs - iso_offset(s.get(19..).unwrap_or("")));
     }
     let parts: Vec<&str> = s.split_whitespace().collect();
     let p = if parts.first().map(|p| p.ends_with(',')).unwrap_or(false) { &parts[1..] } else { &parts[..] };
@@ -186,8 +236,8 @@ fn parse_date(s: &str) -> Option<i64> {
         + hms.next().unwrap_or(0);
     let off = match p.get(4) {
         Some(z) if z.len() == 5 && (z.starts_with('+') || z.starts_with('-')) => {
-            let h: i64 = z[1..3].parse().unwrap_or(0);
-            let m: i64 = z[3..5].parse().unwrap_or(0);
+            let h: i64 = z.get(1..3).and_then(|x| x.parse().ok()).unwrap_or(0);
+            let m: i64 = z.get(3..5).and_then(|x| x.parse().ok()).unwrap_or(0);
             (h * 3600 + m * 60) * if z.starts_with('-') { -1 } else { 1 }
         }
         _ => 0,
@@ -198,8 +248,8 @@ fn parse_date(s: &str) -> Option<i64> {
 fn iso_offset(tail: &str) -> i64 {
     let t = tail.trim_start_matches(|c: char| c == '.' || c.is_ascii_digit());
     if t.len() >= 6 && (t.starts_with('+') || t.starts_with('-')) {
-        let h: i64 = t[1..3].parse().unwrap_or(0);
-        let m: i64 = t[4..6].parse().unwrap_or(0);
+        let h: i64 = t.get(1..3).and_then(|x| x.parse().ok()).unwrap_or(0);
+        let m: i64 = t.get(4..6).and_then(|x| x.parse().ok()).unwrap_or(0);
         return (h * 3600 + m * 60) * if t.starts_with('-') { -1 } else { 1 };
     }
     0
@@ -240,6 +290,28 @@ mod tests {
         assert_eq!(items[0].summary, "Hello world");
         assert_eq!(items[0].link, "https://example.com/a");
         assert_eq!(items[0].ts, days_from_civil(2026, 11, 10) * 86400 + 14 * 3600);
+    }
+
+    #[test]
+    fn links_must_be_web_pages() {
+        let entry = |l: &str| parse(&format!("<feed><entry><title>T</title>{l}</entry></feed>"))[0].link.clone();
+        assert_eq!(entry(r#"<link href="file:///C:/Windows/System32/calc.exe"/>"#), "");
+        assert_eq!(entry(r#"<link href="httpx:evil"/>"#), "");
+        assert_eq!(
+            entry(r#"<link rel="self" href="https://a.example/feed"/><link rel='alternate' href='https://a.example/?a=1&amp;b=2'/>"#),
+            "https://a.example/?a=1&b=2"
+        );
+        assert_eq!(parse("<rss><item><title>T</title><link>javascript:x</link></item></rss>")[0].link, "");
+    }
+
+    #[test]
+    fn encodings() {
+        let mut b = br#"<?xml version="1.0" encoding="windows-1256"?><t>"#.to_vec();
+        b.extend([0xe3, 0xd1, 0xcd, 0xc8, 0xc7]);
+        assert!(to_text(&b).ends_with("مرحبا"));
+        assert_eq!(to_text("مرحبا".as_bytes()), "مرحبا");
+        assert_eq!(to_text(&[0xff, 0xfe, 0x45, 0x06]), "م");
+        assert_eq!(to_text(b""), "");
     }
 
     #[test]

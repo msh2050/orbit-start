@@ -1,4 +1,64 @@
-//! Minimal editable text buffer (search box, notes, calculator).
+//! Minimal editable text buffer (search box, notes, calculator) and the
+//! letter folding that search uses.
+
+/// One character as search sees it. Arabic letters that are often typed one
+/// for the other become the same letter; vowel marks and stretching vanish.
+fn fold_char(c: char, out: &mut String) {
+    match c {
+        'أ' | 'إ' | 'آ' | 'ٱ' => out.push('ا'),
+        'ى' | 'ئ' => out.push('ي'),
+        'ؤ' => out.push('و'),
+        'ة' => out.push('ه'),
+        '\u{0640}' | '\u{064B}'..='\u{0652}' | '\u{0670}' => {}
+        _ => {
+            for l in ascii_digit(c).to_lowercase() {
+                out.push(l);
+            }
+        }
+    }
+}
+
+/// Arabic and Persian digits and number signs as their ASCII counterparts.
+pub fn ascii_digit(c: char) -> char {
+    match c {
+        '٠'..='٩' => (b'0' + (c as u32 - '٠' as u32) as u8) as char,
+        '۰'..='۹' => (b'0' + (c as u32 - '۰' as u32) as u8) as char,
+        '٫' => '.',
+        '٬' => ',',
+        '٪' => '%',
+        _ => c,
+    }
+}
+
+/// Text in the form names and queries are compared in.
+pub fn fold(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        fold_char(c, &mut out);
+    }
+    out
+}
+
+/// UTF-16 range (start, length) of a folded query inside a title as displayed.
+pub fn find_folded(title: &str, q: &str) -> Option<(u32, u32)> {
+    let mut folded = String::with_capacity(title.len());
+    // For every title character: where it starts, folded and in UTF-16.
+    let mut starts = Vec::with_capacity(title.len() + 1);
+    let mut at = 0u32;
+    for c in title.chars() {
+        starts.push((folded.len(), at));
+        fold_char(c, &mut folded);
+        at += c.len_utf16() as u32;
+    }
+    starts.push((folded.len(), at));
+    let from = folded.find(q)?;
+    let to = from + q.len();
+    let start = starts.iter().rev().find(|s| s.0 <= from)?.1;
+    // Marks on the last letter belong to it, so stop at the next letter.
+    let next = starts.iter().find(|s| s.0 >= to)?.0;
+    let end = starts.iter().rev().find(|s| s.0 == next)?.1;
+    Some((start, end.saturating_sub(start)))
+}
 
 #[derive(Default, Clone)]
 pub struct TextField {
@@ -82,6 +142,22 @@ impl TextField {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folding() {
+        assert_eq!(fold("أحمد"), fold("احمد"));
+        assert_eq!(fold("مكتبة"), fold("مكتبه"));
+        assert_eq!(fold("مُحَمَّد"), "محمد");
+        assert_eq!(fold("Report ٢٠٢٦"), "report 2026");
+        assert_eq!(find_folded("My Report", "rep"), Some((3, 3)));
+        assert_eq!(find_folded("ملف أحمد", "احمد"), Some((4, 4)));
+        assert_eq!(find_folded("مُحَمَّد", "محم"), Some((0, 7)));
+        assert_eq!(find_folded("مُحَمَّدٌ", "محمد"), Some((0, 9)));
+        // Lowercase forms of a different length, and characters outside the BMP.
+        assert_eq!(find_folded("İx", "x"), Some((1, 1)));
+        assert_eq!(find_folded("😀 note", "note"), Some((3, 4)));
+        assert_eq!(find_folded("abc", "z"), None);
+    }
 
     #[test]
     fn editing_unicode() {

@@ -27,13 +27,29 @@ static STYLE: AtomicU8 = AtomicU8::new(0);
 /// Screen x of the leftmost taskbar button; free space lies to its left.
 static LEFTMOST: AtomicI32 = AtomicI32::new(i32::MAX);
 
-pub fn leftmost() -> i32 {
-    LEFTMOST.load(Ordering::Relaxed)
+/// None until the buttons have been found.
+pub fn leftmost() -> Option<i32> {
+    Some(LEFTMOST.load(Ordering::Relaxed)).filter(|&x| x != i32::MAX)
 }
+
+/// Guards the taskbar's shape; true once the program is closing, after which
+/// the worker must not clip the taskbar again.
+static CLOSING: Mutex<bool> = Mutex::new(false);
 /// Window property set on the taskbar while we have it clipped.
 const MARK: PCWSTR = w!("OrbitStartShaped");
 
+/// Style value for demo runs: read the buttons, never touch the taskbar
+/// (the user's own copy may be shaping it at the same time).
+const LOOK_ONLY: u8 = 255;
+
+pub fn look_only() {
+    STYLE.store(LOOK_ONLY, Ordering::Relaxed);
+}
+
 pub fn set_style(s: TaskbarStyle) {
+    if STYLE.load(Ordering::Relaxed) == LOOK_ONLY {
+        return;
+    }
     STYLE.store(
         match s {
             TaskbarStyle::Default => 0,
@@ -45,10 +61,12 @@ pub fn set_style(s: TaskbarStyle) {
 }
 
 pub fn point_on_start(pt: POINT) -> bool {
-    match START_RECTS.try_lock() {
+    let inside = match START_RECTS.try_lock() {
         Ok(v) => v.iter().any(|r| pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom),
         Err(_) => false,
-    }
+    };
+    // A full-screen game or another window may be covering the button.
+    inside && unsafe { tray_window().is_some_and(|tray| GetAncestor(WindowFromPoint(pt), GA_ROOT) == tray) }
 }
 
 unsafe fn tray_window() -> Option<HWND> {
@@ -57,6 +75,11 @@ unsafe fn tray_window() -> Option<HWND> {
 
 /// Removes any clipping we applied to the taskbar.
 pub fn restore() {
+    if STYLE.load(Ordering::Relaxed) == LOOK_ONLY {
+        return;
+    }
+    let mut closing = CLOSING.lock().unwrap_or_else(|e| e.into_inner());
+    *closing = true;
     unsafe {
         if let Some(tray) = tray_window() {
             SetWindowRgn(tray, None, true);
@@ -165,34 +188,58 @@ unsafe fn has_region(tray: HWND) -> bool {
 pub fn worker(rx: Receiver<()>) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let uia: Option<IUIAutomation> = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok();
+        let mut uia: Option<IUIAutomation> = None;
         // (taskbar window, shape) most recently applied.
         let mut applied: Option<(isize, Vec<[i32; 4]>)> = None;
+        // Looks in a row that found no buttons.
+        let mut misses = 0u32;
         loop {
             let style = STYLE.load(Ordering::Relaxed);
+            if uia.is_none() {
+                uia = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok();
+            }
             if let (Some(uia), Some(tray)) = (&uia, tray_window()) {
                 let mut wr = RECT::default();
                 let _ = GetWindowRect(tray, &mut wr);
                 let (start, btns) = buttons(uia, tray);
+                misses = if btns.is_empty() { misses.saturating_add(1) } else { 0 };
                 if let Ok(mut s) = START_RECTS.lock() {
                     *s = start.into_iter().collect();
                 }
-                LEFTMOST.store(btns.iter().map(|r| r.left).min().unwrap_or(i32::MAX), Ordering::Relaxed);
+                if let Some(left) = btns.iter().map(|r| r.left).min() {
+                    LEFTMOST.store(left, Ordering::Relaxed);
+                }
                 let rects = shape(style, tray, wr, &btns);
                 let key = (tray.0 as isize, rects.clone());
                 let lost = !rects.is_empty() && !has_region(tray);
                 let was_shaped = applied.as_ref().map(|a| !a.1.is_empty()).unwrap_or(false)
                     || !GetPropW(tray, MARK).is_invalid();
-                if applied.as_ref() != Some(&key) || lost {
+                if style != LOOK_ONLY && (applied.as_ref() != Some(&key) || lost) {
                     if !rects.is_empty() || was_shaped {
+                        let closing = CLOSING.lock().unwrap_or_else(|e| e.into_inner());
+                        if *closing {
+                            break;
+                        }
                         apply(tray, &rects);
                     }
                     applied = Some(key);
                 }
+            } else {
+                misses = misses.saturating_add(1);
             }
-            let wait = if style == 2 { Duration::from_millis(1500) } else { Duration::from_secs(20) };
-            if let Err(RecvTimeoutError::Disconnected) = rx.recv_timeout(wait) {
-                break;
+            // One empty answer happens while the taskbar rearranges itself.
+            if misses > 1 {
+                LEFTMOST.store(i32::MAX, Ordering::Relaxed);
+            }
+            let wait = if style == 2 || (1..20).contains(&misses) { Duration::from_millis(1500) } else { Duration::from_secs(20) };
+            match rx.recv_timeout(wait) {
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {}
+                Ok(()) => {
+                    // Let the buttons finish moving, and answer a burst once.
+                    std::thread::sleep(Duration::from_millis(250));
+                    while rx.try_recv().is_ok() {}
+                }
             }
         }
     }

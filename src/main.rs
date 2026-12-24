@@ -12,6 +12,8 @@ mod sysinfo;
 mod taskbar;
 mod text;
 mod ui;
+mod units;
+mod wifi;
 mod wins;
 
 use std::cell::{Cell, RefCell};
@@ -52,12 +54,15 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 const CF_UNICODETEXT: u32 = 13;
 const WM_CLICKAWAY: u32 = WM_APP + 7;
 const WM_STATS: u32 = WM_APP + 8;
-/// Timer that re-registers the keyboard and mouse hooks.
-const HOOK_TIMER: usize = 3;
+const WM_WIFI: u32 = WM_APP + 9;
+const WM_LISTS_READY: u32 = WM_APP + 10;
+/// Timer that redraws quickly while the Wi-Fi number blinks.
+const BLINK_TIMER: usize = 4;
 const CLASS: PCWSTR = w!("OrbitStartMenu");
 const ISLAND_CLASS: PCWSTR = w!("OrbitStartIsland");
-/// Island layout, in layout units: stats pill, gap, folder pill.
+/// Island layout, in layout units: stats pill, gap, Wi-Fi pill, gap, folder pill.
 const ISL_STATS_W: f32 = 452.0;
+const ISL_WIFI_W: f32 = 70.0;
 const ISL_GAP: f32 = 8.0;
 const ISL_BTN: f32 = 40.0;
 const ISL_FOLDERS: [(&str, &str); 3] = [("\u{E896}", "shell:Downloads"), ("\u{E8A5}", "shell:Personal"), ("\u{E8B7}", "shell:Profile")];
@@ -69,6 +74,7 @@ static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 static HOOK_ON: AtomicBool = AtomicBool::new(false);
 static WIN_DOWN: AtomicBool = AtomicBool::new(false);
 static WIN_OTHER: AtomicBool = AtomicBool::new(false);
+static ESC_HELD: AtomicBool = AtomicBool::new(false);
 static WIN_TIME: AtomicU32 = AtomicU32::new(0);
 /// Redirect clicks on the taskbar Start button to this menu.
 static START_ON: AtomicBool = AtomicBool::new(false);
@@ -81,6 +87,7 @@ static MENU_RECT: [std::sync::atomic::AtomicI32; 4] = [
     std::sync::atomic::AtomicI32::new(0),
     std::sync::atomic::AtomicI32::new(0),
 ];
+static MUTEX_HELD: AtomicBool = AtomicBool::new(false);
 static NO_HOOKS: AtomicBool = AtomicBool::new(false);
 /// Message id Windows uses to tell us about app windows opening and closing.
 static SHELLHOOK: AtomicU32 = AtomicU32::new(0);
@@ -108,6 +115,37 @@ static TASKBAR_TX: Mutex<Option<Sender<()>>> = Mutex::new(None);
 static KB_HOOK: AtomicIsize = AtomicIsize::new(0);
 static MS_HOOK: AtomicIsize = AtomicIsize::new(0);
 
+/// Thread id of `hook_thread`, 0 before it runs.
+static HOOK_THREAD: AtomicU32 = AtomicU32::new(0);
+
+/// Every key press and mouse move of the whole PC waits for the hooks, so they
+/// get a thread that does nothing else: the menu's own thread can be held up by
+/// a slow program start or a program that hangs.
+fn hook_thread() {
+    unsafe {
+        HOOK_THREAD.store(GetCurrentThreadId(), Ordering::Relaxed);
+        install_hooks();
+        SetTimer(None, 0, 60_000, None);
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            // The minute timer, or a nudge after the PC woke up.
+            if msg.message == WM_TIMER || msg.message == WM_APP {
+                install_hooks();
+            }
+        }
+        remove_hooks();
+    }
+}
+
+fn tell_hook_thread(msg: u32) {
+    let id = HOOK_THREAD.load(Ordering::Relaxed);
+    if id != 0 {
+        unsafe {
+            let _ = PostThreadMessageW(id, msg, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
 /// (Re)registers the low-level keyboard and mouse hooks. Windows silently
 /// drops a hook whose thread was too slow to answer, which would make the
 /// Windows key stop opening the menu, so this runs again every minute and
@@ -118,8 +156,9 @@ unsafe fn install_hooks() {
         (&KB_HOOK, WH_KEYBOARD_LL, kb_hook as unsafe extern "system" fn(i32, WPARAM, LPARAM) -> LRESULT),
         (&MS_HOOK, WH_MOUSE_LL, mouse_hook as unsafe extern "system" fn(i32, WPARAM, LPARAM) -> LRESULT),
     ] {
-        let new = SetWindowsHookExW(id, Some(proc_), Some(hinst), 0).ok();
-        let old = slot.swap(new.map(|h| h.0 as isize).unwrap_or(0), Ordering::Relaxed);
+        // If this fails, the hook that is there stays.
+        let Ok(new) = SetWindowsHookExW(id, Some(proc_), Some(hinst), 0) else { continue };
+        let old = slot.swap(new.0 as isize, Ordering::Relaxed);
         if old != 0 {
             let _ = UnhookWindowsHookEx(HHOOK(old as *mut _));
         }
@@ -183,7 +222,6 @@ fn sync_taskbar_settings() {
 }
 
 struct Shell {
-    hwnd: HWND,
     gfx: Gfx,
     app: App,
     visible: bool,
@@ -244,7 +282,10 @@ unsafe extern "system" fn kb_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT 
                     && GetAsyncKeyState(VK_SHIFT.0 as i32) >= 0
                     && GetAsyncKeyState(VK_MENU.0 as i32) >= 0
                 {
-                    let _ = PostMessageW(Some(main_hwnd()), WM_TOGGLE, WPARAM(0), LPARAM(0));
+                    // Holding the keys down repeats them; toggle only once.
+                    if !ESC_HELD.swap(true, Ordering::Relaxed) {
+                        let _ = PostMessageW(Some(main_hwnd()), WM_TOGGLE, WPARAM(0), LPARAM(0));
+                    }
                     return LRESULT(1);
                 }
                 if is_win {
@@ -257,6 +298,8 @@ unsafe extern "system" fn kb_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT 
                 } else if WIN_DOWN.load(Ordering::Relaxed) {
                     WIN_OTHER.store(true, Ordering::Relaxed);
                 }
+            } else if k.vkCode == VK_ESCAPE.0 as u32 {
+                ESC_HELD.store(false, Ordering::Relaxed);
             } else if is_win && WIN_DOWN.swap(false, Ordering::Relaxed) && !WIN_OTHER.load(Ordering::Relaxed) {
                 // Win was tapped on its own. Swallow the release and replay it
                 // behind a no-op key so Windows does not open its own Start menu.
@@ -273,9 +316,11 @@ unsafe extern "system" fn kb_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT 
                     },
                 };
                 let seq = [key(0xE8, false), key(0xE8, true), key(k.vkCode as u16, true)];
-                SendInput(&seq, std::mem::size_of::<INPUT>() as i32);
-                let _ = PostMessageW(Some(main_hwnd()), WM_TOGGLE, WPARAM(0), LPARAM(0));
-                return LRESULT(1);
+                // Without the replay Windows would think the key is still down.
+                if SendInput(&seq, std::mem::size_of::<INPUT>() as i32) == seq.len() as u32 {
+                    let _ = PostMessageW(Some(main_hwnd()), WM_TOGGLE, WPARAM(0), LPARAM(0));
+                    return LRESULT(1);
+                }
             }
         }
     }
@@ -296,6 +341,7 @@ unsafe extern "system" fn mouse_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESU
             }
         }
         if msg == WM_LBUTTONDOWN {
+            SWALLOW_UP.store(false, Ordering::Relaxed);
             if START_ON.load(Ordering::Relaxed) {
                 let m = &*(lp.0 as *const MSLLHOOKSTRUCT);
                 if taskbar::point_on_start(m.pt) {
@@ -394,7 +440,7 @@ unsafe fn place(s: &mut Shell) -> (i32, i32, i32, i32) {
     s.k = k;
     s.gfx.resize(w as u32, h as u32);
     s.gfx.set_scale(k);
-    s.app.icon_px = ((48.0 * k).round() as i32).clamp(32, 128);
+    s.app.set_icon_px(((48.0 * k).round() as i32).clamp(32, 128));
     (x.round() as i32, y.round() as i32, w as i32, h as i32)
 }
 
@@ -404,7 +450,8 @@ unsafe fn force_foreground(hwnd: HWND) {
     if fg != hwnd && !fg.is_invalid() {
         let other = GetWindowThreadProcessId(fg, None);
         let me = GetCurrentThreadId();
-        if other != 0 && other != me {
+        // Joining the input of a program that hangs would hang us as well.
+        if other != 0 && other != me && !IsHungAppWindow(fg).as_bool() {
             let _ = AttachThreadInput(me, other, true);
             let _ = SetForegroundWindow(hwnd);
             let _ = BringWindowToTop(hwnd);
@@ -557,8 +604,9 @@ unsafe fn clipboard_text(hwnd: HWND) -> Option<String> {
         let hg = HGLOBAL(h.0);
         let p = GlobalLock(hg) as *const u16;
         if !p.is_null() {
+            let max = (GlobalSize(hg) / 2).min(100_000);
             let mut len = 0;
-            while len < 100_000 && *p.add(len) != 0 {
+            while len < max && *p.add(len) != 0 {
                 len += 1;
             }
             out = Some(String::from_utf16_lossy(std::slice::from_raw_parts(p, len)));
@@ -574,15 +622,40 @@ unsafe fn set_clipboard_text(hwnd: HWND, s: &str) {
     let Ok(hg) = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2) else { return };
     let p = GlobalLock(hg) as *mut u16;
     if p.is_null() {
+        let _ = GlobalFree(Some(hg));
         return;
     }
     std::ptr::copy_nonoverlapping(wide.as_ptr(), p, wide.len());
     let _ = GlobalUnlock(hg);
+    // Once it is on the clipboard the memory belongs to Windows.
+    let mut given = false;
     if OpenClipboard(Some(hwnd)).is_ok() {
         let _ = EmptyClipboard();
-        let _ = SetClipboardData(CF_UNICODETEXT, Some(HANDLE(hg.0)));
+        given = SetClipboardData(CF_UNICODETEXT, Some(HANDLE(hg.0))).is_ok();
         let _ = CloseClipboard();
     }
+    if !given {
+        let _ = GlobalFree(Some(hg));
+    }
+}
+
+/// File dialogs make the chosen folder the current one. Programs started from
+/// here inherit it, and Windows looks for programs in it, so step out again.
+fn leave_folder() {
+    if let Some(home) = std::env::var_os("USERPROFILE") {
+        let _ = std::env::set_current_dir(home);
+    }
+}
+
+/// Runs shell work on a thread of its own and posts the result to the window.
+fn in_background<T: 'static>(msg: u32, work: impl FnOnce() -> T + Send + 'static) {
+    std::thread::spawn(move || unsafe {
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        post_box(msg, work());
+        if com {
+            CoUninitialize();
+        }
+    });
 }
 
 /// Shows an open or save dialog for layout files and returns the chosen path.
@@ -608,6 +681,7 @@ unsafe fn layout_dialog(save: bool) -> Option<String> {
     with(|s| s.modal = true);
     let ok = if save { GetSaveFileNameW(&mut ofn) } else { GetOpenFileNameW(&mut ofn) };
     with(|s| s.modal = false);
+    leave_folder();
     force_foreground(hwnd);
     if !ok.as_bool() {
         return None;
@@ -760,12 +834,8 @@ unsafe fn run_pending() {
                             .and_then(|s| serde_json::from_str::<Layout>(&s).ok());
                         if let Some(layout) = layout {
                             with(|s| {
-                                s.app.cfg.apply_layout(layout);
-                                s.app.page = 0;
-                                s.app.refresh_theme();
-                                s.app.dirty = true;
+                                s.app.replace_layout(layout);
                             });
-                            relayout(false);
                         }
                     }
                 }
@@ -777,30 +847,32 @@ unsafe fn run_pending() {
                 }
                 Pending::FetchNews => {
                     if let Some(url) = with(|s| s.app.cfg.news_url.clone()) {
-                        std::thread::spawn(move || {
-                            unsafe {
-                                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-                            }
-                            post_box(WM_NEWS_READY, news::fetch(&url));
-                        });
+                        in_background(WM_NEWS_READY, move || (news::fetch(&url), url));
                     }
                 }
                 Pending::RefreshApps => {
-                    std::thread::spawn(|| {
-                        unsafe {
-                            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-                        }
-                        post_box(WM_APPS_READY, apps::index_apps());
-                    });
+                    in_background(WM_APPS_READY, apps::index_apps);
                 }
                 Pending::RefreshFiles => {
-                    std::thread::spawn(|| {
-                        unsafe {
-                            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+                    in_background(WM_FILES_READY, apps::index_files);
+                }
+                Pending::LaunchAll(ids) => {
+                    // A publisher's group can hold dozens of programs.
+                    if ids.len() > 8 {
+                        with(|s| s.modal = true);
+                        let text = HSTRING::from(format!("Open all {} apps in this group?", ids.len()));
+                        let answer = MessageBoxW(Some(main_hwnd()), &text, w!("Orbit Start"), MB_OKCANCEL | MB_ICONQUESTION);
+                        with(|s| s.modal = false);
+                        if answer != IDOK {
+                            continue;
                         }
-                        post_box(WM_FILES_READY, apps::index_files());
+                    }
+                    with(|s| {
+                        s.app.pending.extend(ids.into_iter().map(|target| Pending::Launch { target, admin: false }));
+                        s.app.pending.push(Pending::Hide);
                     });
                 }
+                Pending::GatherLists(wanted) => in_background(WM_LISTS_READY, move || wanted.gather()),
             }
         }
         invalidate();
@@ -834,6 +906,7 @@ fn demo_config(value: &dyn Fn(&str) -> Option<String>) -> Config {
     }
     cfg.position = Position::Center;
     cfg.hook_win_key = false;
+    cfg.hook_start_button = false;
     cfg.taskbar_info = false;
     cfg.pinned_initialized = false;
     cfg.sanitize();
@@ -1008,6 +1081,15 @@ fn temp_color(t: f32, normal: Color) -> Color {
     }
 }
 
+/// Left edge of the folder pill; the Wi-Fi pill before it is optional.
+fn island_folders_x(wifi: bool) -> f32 {
+    ISL_STATS_W + ISL_GAP + if wifi { ISL_WIFI_W + ISL_GAP } else { 0.0 }
+}
+
+fn island_width(wifi: bool) -> f32 {
+    island_folders_x(wifi) + ISL_BTN * ISL_FOLDERS.len() as f32 + 12.0
+}
+
 fn draw_island(g: &mut Gfx, app: &App, h: f32) {
     use gfx::{ts, Rect};
     let t = app.theme;
@@ -1073,7 +1155,26 @@ fn draw_island(g: &mut Gfx, app: &App, h: f32) {
         }
     }
 
-    let fx = ISL_STATS_W + ISL_GAP;
+    // Devices on the Wi-Fi; the whole pill blinks when the number changes.
+    if app.island_wifi {
+        let r = Rect::new(ISL_STATS_W + ISL_GAP, 0.0, ISL_WIFI_W, h);
+        pill(g, r);
+        let (icon_c, text_c) = match app.wifi_lit() {
+            Some(c) => {
+                g.fill_rr(r, 12.0, c);
+                (Color::rgb(0xffffff), Color::rgb(0xffffff))
+            }
+            None => (t.accent, t.fg),
+        };
+        g.text("\u{E701}", Rect::new(r.x + 10.0, 0.0, 24.0, h), ts(17.0).icon().center(), icon_c);
+        let n = match app.wifi.status {
+            wifi::Status::Count(n) => n.to_string(),
+            _ => "…".into(),
+        };
+        g.text(&n, Rect::new(r.x + 36.0, 0.0, 28.0, h), ts(16.0).semi().center(), text_c);
+    }
+
+    let fx = island_folders_x(app.island_wifi);
     pill(g, Rect::new(fx, 0.0, ISL_BTN * ISL_FOLDERS.len() as f32 + 12.0, h));
     for (i, (glyph, _)) in ISL_FOLDERS.iter().enumerate() {
         g.text(glyph, Rect::new(fx + 6.0 + i as f32 * ISL_BTN, 0.0, ISL_BTN, h), ts(16.0).icon().center(), t.fg);
@@ -1084,7 +1185,19 @@ fn draw_island(g: &mut Gfx, app: &App, h: f32) {
 /// Once a second: place the island in the taskbar's free space, refresh the
 /// numbers, or hide it when it does not fit or something is full screen.
 unsafe fn island_tick() {
-    let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) else { return };
+    let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) else {
+        // Explorer is restarting: there is no taskbar to sit on.
+        let island = with(|s| {
+            s.island_live = false;
+            s.app.island_on = false;
+            s.app.tick();
+            s.island.as_ref().map(|i| i.0)
+        });
+        if let Some(ih) = island.flatten() {
+            let _ = ShowWindow(ih, SW_HIDE);
+        }
+        return;
+    };
     let mut tb = RECT::default();
     let _ = GetWindowRect(tray, &mut tb);
     let k = GetDpiForWindow(tray).max(96) as f32 / 96.0;
@@ -1094,10 +1207,16 @@ unsafe fn island_tick() {
         let on = s.app.cfg.taskbar_info;
         let Some((ih, ig)) = s.island.as_mut() else { return None };
         let m = (4.0 * k) as i32;
-        let total = ISL_STATS_W + ISL_GAP + ISL_BTN * ISL_FOLDERS.len() as f32 + 12.0;
-        let (w, h) = ((total * k).round() as i32, tb.bottom - tb.top - 2 * m);
+        let h = tb.bottom - tb.top - 2 * m;
         let x = tb.left + m + (6.0 * k) as i32;
-        let fits = (x + w + (16.0 * k) as i32) < taskbar::leftmost() && h > 10 && IsWindowVisible(tray).as_bool();
+        let width = |wifi: bool| (island_width(wifi) * k).round() as i32;
+        // Unknown button positions count as no room.
+        let room = |w: i32| taskbar::leftmost().is_some_and(|left| x + w + ((16.0 * k) as i32) < left);
+        // The Wi-Fi pill goes first when space is short.
+        let wifi = s.app.cfg.taskbar_wifi && s.app.wifi.status != wifi::Status::Off && room(width(true));
+        s.app.island_wifi = wifi;
+        let w = width(wifi);
+        let fits = room(w) && h > 10 && IsWindowVisible(tray).as_bool();
         let live = on && fits && !busy;
         if live != s.island_live {
             log(&format!(
@@ -1108,15 +1227,17 @@ unsafe fn island_tick() {
         }
         s.island_live = live;
         s.app.island_on = s.island_live;
+        // Also when hidden, so that nothing is measured during a game.
+        s.app.tick();
         if !s.island_live {
             return Some((*ih, None));
         }
-        s.app.island_on = true;
-        s.app.tick();
         ig.resize(w as u32, h as u32);
         ig.set_scale(k);
         draw_island(ig, &s.app, h as f32 / k);
-        Some((*ih, Some((x, tb.top + m, w, h))))
+        // A demo island sits above the taskbar, clear of the real one.
+        let y = if s.app.demo { tb.top - h - m } else { tb.top + m };
+        Some((*ih, Some((x, y, w, h))))
     });
     match place.flatten() {
         Some((ih, Some((x, y, w, h)))) => {
@@ -1126,6 +1247,32 @@ unsafe fn island_tick() {
             let _ = ShowWindow(ih, SW_HIDE);
         }
         None => {}
+    }
+}
+
+/// Shows the current Wi-Fi number wherever it is on screen.
+unsafe fn redraw_wifi() {
+    let (menu, island) = with(|s| (s.visible, s.island_live)).unwrap_or_default();
+    if island {
+        island_tick();
+    }
+    if menu {
+        invalidate();
+    }
+}
+
+/// Made-up numbers for a demo run: a device joins or leaves every 12 seconds.
+fn demo_wifi() {
+    let gateway = Some(std::net::Ipv4Addr::new(192, 0, 2, 1));
+    let mut before = None;
+    let names = ["Alex-Phone", "Living-room-TV", "Tablet", "Printer", "Sam-Phone"];
+    for n in [4u32, 5, 6, 5].into_iter().cycle() {
+        let change = before.map(|b| (b, n));
+        let who = before.map(|b: u32| names[b.max(n) as usize - 2].to_string());
+        let names = names[..n as usize - 1].iter().map(|s| s.to_string()).collect();
+        post_box(WM_WIFI, wifi::Update { status: wifi::Status::Count(n), gateway, change, who, names });
+        before = Some(n);
+        std::thread::sleep(std::time::Duration::from_secs(12));
     }
 }
 
@@ -1197,9 +1344,17 @@ unsafe extern "system" fn island_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             let k = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
             let x = mouse_pos(lp).0 / k;
             if x < ISL_STATS_W {
-                apps::shell_open("taskmgr.exe", "open");
+                let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+                apps::shell_open(&format!("{root}\\System32\\taskmgr.exe"), "open");
             } else {
-                let i = ((x - ISL_STATS_W - ISL_GAP - 6.0) / ISL_BTN).floor();
+                let (wifi, page) = with(|s| (s.app.island_wifi, s.app.router_page())).unwrap_or_default();
+                if wifi && x < island_folders_x(true) - ISL_GAP {
+                    if let Some(page) = page {
+                        apps::shell_open(&page, "open");
+                    }
+                    return LRESULT(0);
+                }
+                let i = ((x - island_folders_x(wifi) - 6.0) / ISL_BTN).floor();
                 if i >= 0.0 && (i as usize) < ISL_FOLDERS.len() {
                     apps::shell_open(ISL_FOLDERS[i as usize].1, "open");
                 }
@@ -1245,6 +1400,8 @@ unsafe fn tray(hwnd: HWND, add: bool) {
             nid.szTip[i] = c;
         }
         let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+        // The notification area keeps its own copy.
+        let _ = DestroyIcon(nid.hIcon);
     } else {
         let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
     }
@@ -1265,11 +1422,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
     if msg != 0 && msg == SHELLHOOK.load(Ordering::Relaxed) {
         match wp.0 & 0x7fff {
+            // Taskbar buttons come and go with windows, which moves Start.
             1 => {
                 with(|s| s.app.win_created(lp.0));
+                ping_taskbar();
             }
             2 => {
                 with(|s| s.app.win_destroyed(lp.0));
+                ping_taskbar();
             }
             _ => {}
         }
@@ -1281,14 +1441,37 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let st = Box::from_raw(lp.0 as *mut sysinfo::Stats);
             with(|s| s.app.set_stats(*st));
         }
-        WM_TIMER if wp.0 == HOOK_TIMER => install_hooks(),
+        WM_WIFI => {
+            let u = Box::from_raw(lp.0 as *mut wifi::Update);
+            if let Some((a, b)) = u.change {
+                log(&format!("wi-fi devices {a} -> {b}"));
+            }
+            if with(|s| s.app.set_wifi(*u)) == Some(true) {
+                SetTimer(Some(hwnd), BLINK_TIMER, 250, None);
+            }
+            redraw_wifi();
+        }
+        WM_TIMER if wp.0 == BLINK_TIMER => {
+            if with(|s| s.app.wifi_blinking()) == Some(false) {
+                let _ = KillTimer(Some(hwnd), BLINK_TIMER);
+            }
+            redraw_wifi();
+        }
         WM_POWERBROADCAST => {
             // Back from sleep: hooks and taskbar positions may be stale.
             if wp.0 as u32 == PBT_APMRESUMEAUTOMATIC || wp.0 as u32 == PBT_APMRESUMESUSPEND {
-                install_hooks();
+                tell_hook_thread(WM_APP);
                 ping_taskbar();
             }
             return LRESULT(1);
+        }
+        // Signing out or shutting down: the menu may never get to close.
+        WM_QUERYENDSESSION => {
+            with(|s| s.app.save_if_dirty());
+            return LRESULT(1);
+        }
+        WM_ENDSESSION => {
+            with(|s| s.app.save_if_dirty());
         }
         WM_TOGGLE => toggle(),
         WM_TRAY => match lp.0 as u32 {
@@ -1323,20 +1506,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let v = Box::from_raw(lp.0 as *mut Vec<apps::FileEntry>);
             with(|s| s.app.files = *v);
         }
+        WM_LISTS_READY => {
+            let v = Box::from_raw(lp.0 as *mut ui::Lists);
+            with(|s| s.app.set_lists(*v));
+            invalidate();
+        }
         WM_ICON_READY => {
             let d = Box::from_raw(lp.0 as *mut apps::IconData);
             with(|s| s.app.set_icon(&mut s.gfx, *d));
             invalidate();
         }
         WM_NEWS_READY => {
-            let v = Box::from_raw(lp.0 as *mut Vec<news::NewsItem>);
-            with(|s| {
-                s.app.news_loading = false;
-                if !v.is_empty() {
-                    s.app.news = *v;
-                    s.app.news_at = Some(Instant::now());
-                }
-            });
+            let (items, url) = *Box::from_raw(lp.0 as *mut (Vec<news::NewsItem>, String));
+            with(|s| s.app.set_news(&url, items));
             invalidate();
         }
         WM_TIMER if wp.0 == 2 => {
@@ -1500,6 +1682,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 }
 
 fn main() {
+    // The release build aborts on a panic with no message; record where it happened.
+    std::panic::set_hook(Box::new(|info| {
+        let thread = std::thread::current().name().unwrap_or("worker").to_string();
+        log(&format!("panic on {thread} thread: {info}"));
+    }));
     log(&format!("starting {}", std::env::args().skip(1).collect::<Vec<_>>().join(" ")));
     // Early in sign-in the graphics or shell may not be ready yet; try again.
     for attempt in 1..=10 {
@@ -1524,19 +1711,32 @@ fn real_main() -> Result<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        leave_folder();
 
         // Keep the sign-in registration in place. This runs before the
         // single-instance check on purpose: launching the program by hand
         // repairs the registration even while another copy is running.
-        if !flag("--pin") && Config::load().autostart && !sysinfo::autostart_ok() {
+        if !flag("--pin") && !flag("--demo") && Config::load().autostart && !sysinfo::autostart_ok() {
             sysinfo::set_autostart(true);
             log("registered to start at sign-in");
         }
 
         // Single instance: a second launch just opens the running menu.
-        let _mutex = CreateMutexW(None, true, w!("OrbitStartMenu.SingleInstance"))?;
-        if GetLastError() == ERROR_ALREADY_EXISTS {
-            if let Ok(existing) = FindWindowW(CLASS, PCWSTR::null()) {
+        // A demo runs next to the user's own copy.
+        let demo = flag("--demo");
+        // A name of its own, so that starting the real menu never finds the demo.
+        let class = if demo { w!("OrbitStartMenu.Demo") } else { CLASS };
+        let mut already = false;
+        let name = if demo { w!("OrbitStartMenu.Demo") } else { w!("OrbitStartMenu.SingleInstance") };
+        // Held until the process ends, also across start attempts: a second
+        // attempt must not mistake the first one for another copy.
+        if !MUTEX_HELD.load(Ordering::Relaxed) {
+            let _mutex = CreateMutexW(None, true, name)?;
+            already = GetLastError() == ERROR_ALREADY_EXISTS;
+            MUTEX_HELD.store(!already, Ordering::Relaxed);
+        }
+        if already {
+            if let Ok(existing) = FindWindowW(class, PCWSTR::null()) {
                 let _ = PostMessageW(Some(existing), WM_TOGGLE, WPARAM(0), LPARAM(0));
             }
             return Ok(());
@@ -1547,13 +1747,13 @@ fn real_main() -> Result<()> {
             lpfnWndProc: Some(wndproc),
             hInstance: hinst,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
-            lpszClassName: CLASS,
+            lpszClassName: class,
             ..Default::default()
         };
         RegisterClassW(&wc);
         let hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP,
-            CLASS,
+            class,
             w!("Orbit Start"),
             WS_POPUP,
             0,
@@ -1567,18 +1767,29 @@ fn real_main() -> Result<()> {
         )?;
         MAIN_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
 
-        let demo = flag("--demo");
-        let cfg = if demo { demo_config(&value) } else { Config::load() };
+        let mut cfg = if demo { demo_config(&value) } else { Config::load() };
+        if demo && flag("--island") {
+            cfg.taskbar_info = true;
+        }
         let software = cfg.renderer != "gpu";
-        let mut gfx = Gfx::new(hwnd, 400, 400, software).or_else(|_| Gfx::new(hwnd, 400, 400, true))?;
+        // Early in sign-in the graphics system may not be ready yet.
+        let mut attempt = 0;
+        let mut gfx = loop {
+            match Gfx::new(hwnd, 400, 400, software).or_else(|_| Gfx::new(hwnd, 400, 400, true)) {
+                Ok(g) => break g,
+                Err(e) if attempt < 20 => {
+                    attempt += 1;
+                    log(&format!("graphics not ready (attempt {attempt}): {e}"));
+                    std::thread::sleep(std::time::Duration::from_secs(3));
+                }
+                Err(e) => return Err(e),
+            }
+        };
 
         let (icon_tx, icon_rx) = std::sync::mpsc::channel();
         let raw = hwnd.0 as isize;
         std::thread::spawn(move || apps::icon_worker(icon_rx, raw, WM_ICON_READY));
-        std::thread::spawn(|| {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            post_box(WM_APPS_READY, apps::index_apps());
-        });
+        in_background(WM_APPS_READY, apps::index_apps);
 
         if demo {
             demo_wallpaper(&gfx, hinst);
@@ -1596,7 +1807,6 @@ fn real_main() -> Result<()> {
 
         SHELL.with(|s| {
             *s.borrow_mut() = Some(Shell {
-                hwnd,
                 gfx,
                 app,
                 visible: false,
@@ -1647,12 +1857,17 @@ fn real_main() -> Result<()> {
         }
 
         tray(hwnd, true);
-        install_hooks();
-        SetTimer(Some(hwnd), HOOK_TIMER, 60_000, None);
+        std::thread::spawn(hook_thread);
 
         let (stats_tx, stats_rx) = std::sync::mpsc::channel();
         with(|s| s.app.stats_wake = Some(stats_tx));
         std::thread::spawn(move || stats_thread(stats_rx));
+        with(|s| s.app.watch_wifi());
+        if demo {
+            std::thread::spawn(demo_wifi);
+        } else {
+            std::thread::spawn(|| wifi::worker(|u| post_box(WM_WIFI, u)));
+        }
 
         // Window open/close notifications (for "recently closed").
         SHELLHOOK.store(RegisterWindowMessageW(w!("SHELLHOOK")), Ordering::Relaxed);
@@ -1667,6 +1882,9 @@ fn real_main() -> Result<()> {
             *slot = Some(tb_tx);
         }
         sync_taskbar_settings();
+        if demo {
+            taskbar::look_only();
+        }
         std::thread::spawn(move || taskbar::worker(tb_rx));
 
         if flag("--show") {
@@ -1695,10 +1913,11 @@ fn real_main() -> Result<()> {
             DispatchMessageW(&msg);
         }
 
-        remove_hooks();
-        with(|s| {
-            let _ = s.hwnd;
-        });
+        tell_hook_thread(WM_QUIT);
+        // Release the graphics objects here; left to the end of the process,
+        // that happens too late and crashes while closing.
+        drop(WALLPAPER.with(|w| w.borrow_mut().take()));
+        drop(SHELL.with(|s| s.borrow_mut().take()));
     }
     Ok(())
 }

@@ -14,6 +14,8 @@ use windows::Win32::System::Threading::*;
 use windows::Win32::System::Time::*;
 use windows::Win32::System::WindowsProgramming::GetUserNameW;
 
+use std::time::Instant;
+
 use crate::gfx::Color;
 
 #[derive(Default, Clone, Copy)]
@@ -51,6 +53,14 @@ pub struct Drive {
     pub root: String,
     pub total: u64,
     pub free: u64,
+}
+
+/// False for paths on network drives (and drives that are not there).
+pub fn is_local(path: &str) -> bool {
+    let Some(letter) = path.chars().next().filter(|c| c.is_ascii_alphabetic()) else { return false };
+    let kind = unsafe { GetDriveTypeW(&HSTRING::from(format!("{letter}:\\"))) };
+    // Removable, fixed, CD, RAM disk.
+    matches!(kind, 2 | 3 | 5 | 6)
 }
 
 /// Fixed and removable drives that currently hold a volume.
@@ -160,18 +170,28 @@ pub struct Sampler {
     prev_idle: u64,
     prev_total: u64,
     gpu: Option<Counter>,
-    gpu_tried: bool,
+    gpu_opened: Option<Instant>,
     net: Option<Counter>,
-    net_tried: bool,
+    net_opened: Option<Instant>,
     net_peak: f32,
     net_up: Option<Counter>,
     gpu_dev: Option<crate::sensors::Gpu>,
-    gpu_dev_tried: bool,
+    gpu_dev_opened: Option<Instant>,
     lhm: crate::sensors::Lhm,
 }
 
 fn ft(f: FILETIME) -> u64 {
     ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64
+}
+
+/// True at most once a minute: sources that are missing at sign-in, or that a
+/// driver update took away, are opened again without trying all the time.
+fn due(last: &mut Option<Instant>) -> bool {
+    let due = last.is_none_or(|t| t.elapsed().as_secs() >= 60);
+    if due {
+        *last = Some(Instant::now());
+    }
+    due
 }
 
 impl Sampler {
@@ -180,27 +200,29 @@ impl Sampler {
             prev_idle: 0,
             prev_total: 0,
             gpu: None,
-            gpu_tried: false,
+            gpu_opened: None,
             net: None,
-            net_tried: false,
+            net_opened: None,
             net_peak: 0.0,
             net_up: None,
             gpu_dev: None,
-            gpu_dev_tried: false,
+            gpu_dev_opened: None,
             lhm: crate::sensors::Lhm::new(),
         }
     }
 
 /// Video memory and temperatures (read only while the stats are on screen).
     fn extra(&mut self, s: &mut Stats) {
-        if !self.gpu_dev_tried {
-            self.gpu_dev_tried = true;
+        if self.gpu_dev.is_none() && due(&mut self.gpu_dev_opened) {
             self.gpu_dev = crate::sensors::Gpu::open();
         }
         if let Some(g) = &self.gpu_dev {
             s.vram_total = g.vram_total as f32 / 1073741824.0;
             s.vram_used = g.vram_used().map(|b| b as f32 / 1073741824.0);
             s.gpu_temp = g.temperature();
+            if s.vram_used.is_none() && s.gpu_temp.is_none() {
+                self.gpu_dev = None;
+            }
         }
         s.cpu_temp = crate::sensors::helper_cpu_temp();
         if s.cpu_temp.is_none() || s.gpu_temp.is_none() {
@@ -239,18 +261,21 @@ impl Sampler {
             }
 
             if want_gpu {
-                if !self.gpu_tried {
-                    self.gpu_tried = true;
-                    self.gpu = Counter::open(w!("\\GPU Engine(*engtype_3D)\\Utilization Percentage"));
-                } else if let Some(c) = &self.gpu {
+                if let Some(c) = &self.gpu {
                     s.gpu = c.read().map(|(sum, _)| (sum as f32 / 100.0).clamp(0.0, 1.0));
+                    if s.gpu.is_none() {
+                        self.gpu = None;
+                    }
+                } else if due(&mut self.gpu_opened) {
+                    self.gpu = Counter::open(w!("\\GPU Engine(*engtype_3D)\\Utilization Percentage"));
                 }
             }
             if want_net {
-                if !self.net_tried {
-                    self.net_tried = true;
-                    self.net = Counter::open(w!("\\Network Interface(*)\\Bytes Received/sec"));
-                    self.net_up = Counter::open(w!("\\Network Interface(*)\\Bytes Sent/sec"));
+                if self.net.is_none() {
+                    if due(&mut self.net_opened) {
+                        self.net = Counter::open(w!("\\Network Interface(*)\\Bytes Received/sec"));
+                        self.net_up = Counter::open(w!("\\Network Interface(*)\\Bytes Sent/sec"));
+                    }
                 } else if let Some(c) = &self.net {
                     if let Some(up) = &self.net_up {
                         s.net_up = up.read().map(|(_, max)| max as f32);
@@ -262,6 +287,8 @@ impl Sampler {
                         self.net_peak = (self.net_peak * 0.995).max(v).max(1048576.0);
                         s.net_down = Some(v);
                         s.net_frac = (v / self.net_peak).clamp(0.0, 1.0);
+                    } else {
+                        self.net = None;
                     }
                 }
             }

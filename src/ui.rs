@@ -14,13 +14,17 @@ use crate::config::*;
 use crate::gfx::*;
 use crate::news::{self, NewsItem};
 use crate::sysinfo::{self, Stats};
-use crate::text::TextField;
+use crate::text::{find_folded, fold, TextField};
+use crate::units;
+use crate::wifi;
 use crate::wins::{self, Closed, Win};
 
 const PAD: f32 = 28.0;
 const RIGHT_W: f32 = 272.0;
 const HEADER_H: f32 = 72.0;
 const SIDE_W: f32 = 236.0;
+/// How long the Wi-Fi number blinks after it changed (half a second on, half off).
+const WIFI_BLINK: std::time::Duration = std::time::Duration::from_secs(10);
 /// Width of the widget column in the Apps style.
 const APPS_LEFT: f32 = 452.0;
 
@@ -81,10 +85,35 @@ impl PairOr for Option<(String, Color)> {
 
 /// UTF-16 range of the query inside a title, for highlighting.
 fn hl_of(title: &str, q: &str) -> (u32, u32) {
-    let l = title.to_lowercase();
-    match l.find(q) {
-        Some(i) => (l[..i].encode_utf16().count() as u32, q.encode_utf16().count() as u32),
-        None => (0, 0),
+    find_folded(title, q).unwrap_or((0, 0))
+}
+
+/// What the disk and the registry know, gathered in the background each time
+/// the menu opens (a sleeping or disconnected drive can take seconds).
+pub struct Lists {
+    recents: Option<Vec<FileEntry>>,
+    drives: Option<Vec<sysinfo::Drive>>,
+    downloads: Option<Vec<FileEntry>>,
+    usage: Option<HashMap<String, f32>>,
+}
+
+/// Which of them are needed.
+#[derive(Clone, Copy)]
+pub struct Wanted {
+    recents: bool,
+    drives: bool,
+    downloads: bool,
+    usage: bool,
+}
+
+impl Wanted {
+    pub fn gather(self) -> Lists {
+        Lists {
+            recents: self.recents.then(apps::recent_files),
+            drives: self.drives.then(sysinfo::drives),
+            downloads: self.downloads.then(|| apps::folder_recent(true, 6)),
+            usage: self.usage.then(apps::usage),
+        }
     }
 }
 
@@ -141,6 +170,7 @@ pub enum Tog {
     H24,
     StartButton,
     TaskbarInfo,
+    TaskbarWifi,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -184,6 +214,7 @@ pub enum Act {
     Export,
     Import,
     Reset,
+    Undo,
     OpenConfig,
     Workspace(usize),
     Window(isize),
@@ -210,6 +241,8 @@ pub enum Act {
 /// Work that must run outside the UI state borrow (window changes, menus,
 /// dialogs, launching programs).
 pub enum Pending {
+    GatherLists(Wanted),
+    LaunchAll(Vec<String>),
     Hide,
     Launch { target: String, admin: bool },
     ContextApp(String),
@@ -269,6 +302,8 @@ struct ResultItem {
 
 pub struct App {
     pub cfg: Config,
+    /// The layout before the last preset, import or reset.
+    undo: Option<Layout>,
     pub theme: Theme,
     pub dirty: bool,
     pub apps: Vec<AppEntry>,
@@ -298,6 +333,14 @@ pub struct App {
     stats: Stats,
     /// Wakes the stats thread at once (it samples in the background).
     pub stats_wake: Option<std::sync::mpsc::Sender<()>>,
+    pub wifi: wifi::Update,
+    /// When the number of Wi-Fi devices last changed (it blinks for a while).
+    wifi_changed: Option<Instant>,
+    /// That change in words: "2 → 3 at 14:05".
+    wifi_note: String,
+    wifi_up: bool,
+    /// The taskbar island currently has room for the Wi-Fi number.
+    pub island_wifi: bool,
     pub news: Vec<NewsItem>,
     pub news_at: Option<Instant>,
     pub news_loading: bool,
@@ -372,6 +415,7 @@ impl App {
         let notes = TextField::new(&cfg.notes, true);
         App {
             cfg,
+            undo: None,
             theme,
             dirty: false,
             apps: Vec::new(),
@@ -400,6 +444,11 @@ impl App {
             drag: None,
             stats: Stats::default(),
             stats_wake: None,
+            wifi: wifi::Update::default(),
+            wifi_changed: None,
+            wifi_note: String::new(),
+            wifi_up: true,
+            island_wifi: false,
             news: Vec::new(),
             news_at: None,
             news_loading: false,
@@ -420,7 +469,8 @@ impl App {
             group_tab: 0,
             usage: HashMap::new(),
             usage_at: None,
-            apps_at: None,
+            // The first index is already being built when this runs.
+            apps_at: Some(Instant::now()),
             drives: Vec::new(),
             downloads: Vec::new(),
             scroll2: 0.0,
@@ -561,7 +611,7 @@ impl App {
                 if !p.exists() {
                     let _ = std::fs::write(&p, b"");
                 }
-                FileEntry { name: n.to_string(), lname: n.to_lowercase(), path: p.to_string_lossy().into_owned() }
+                FileEntry { name: n.to_string(), lname: fold(n), path: p.to_string_lossy().into_owned() }
             })
             .collect();
         self.downloads = files.clone();
@@ -661,12 +711,16 @@ impl App {
         }
     }
 
+    fn group_apps(&self, idx: usize) -> Option<Vec<String>> {
+        // Just after the start the groups are not built yet.
+        let built = self.groups.iter().find(|g| g.ws == Some(idx)).map(|g| g.apps.clone());
+        built.or_else(|| self.cfg.workspaces.get(idx).map(|w| w.apps.clone()))
+    }
+
     pub fn launch_workspace(&mut self, idx: usize) {
-        if let Some(ws) = self.cfg.workspaces.get(idx) {
-            for id in ws.apps.clone() {
-                self.pending.push(Pending::Launch { target: id, admin: false });
-            }
-            self.pending.push(Pending::Hide);
+        // From the built groups: an automatic group's apps are not in the settings.
+        if let Some(ids) = self.group_apps(idx) {
+            self.pending.push(Pending::LaunchAll(ids));
         }
     }
 
@@ -699,6 +753,44 @@ impl App {
             || self.has_widget(Widget::Gauges) && self.cfg.gauges.iter().any(|g| g == "gpu" || g == "vram")
     }
 
+    /// Watches the network only while its number can be seen somewhere.
+    pub fn watch_wifi(&self) {
+        wifi::watch(!self.demo && (self.cfg.taskbar_info && self.cfg.taskbar_wifi || self.has_widget(Widget::Wifi)));
+    }
+
+    /// News from the Wi-Fi thread; returns true when the number changed.
+    pub fn set_wifi(&mut self, u: wifi::Update) -> bool {
+        let (change, who) = (u.change, u.who.clone());
+        self.wifi = u;
+        let Some((before, now)) = change else { return false };
+        let (hm, ampm) = sysinfo::format_time(&sysinfo::local_time(), self.cfg.clock_24h);
+        let what = match who {
+            Some(w) => format!("{w} {}", if now > before { "joined" } else { "left" }),
+            None => format!("Changed {before} → {now}"),
+        };
+        self.wifi_note = format!("{what} at {hm} {ampm}").trim_end().to_string();
+        self.wifi_up = now > before;
+        self.wifi_changed = Some(Instant::now());
+        true
+    }
+
+    pub fn wifi_blinking(&self) -> bool {
+        self.wifi_changed.map(|t| t.elapsed() < WIFI_BLINK).unwrap_or(false)
+    }
+
+    /// Highlight colour while the blink is in its "on" half: green when a
+    /// device joined, orange when one left.
+    pub fn wifi_lit(&self) -> Option<Color> {
+        let t = self.wifi_changed.filter(|_| self.wifi_blinking())?;
+        let on = t.elapsed().as_millis() / 500 % 2 == 0;
+        on.then(|| Color::rgb(if self.wifi_up { 0x2fb380 } else { 0xf07a3c }))
+    }
+
+    /// The router's own page, where the devices are listed by name.
+    pub fn router_page(&self) -> Option<String> {
+        self.wifi.gateway.map(|g| format!("http://{g}/"))
+    }
+
     pub fn on_show(&mut self) {
         self.view = View::Home;
         self.search.clear();
@@ -723,27 +815,27 @@ impl App {
             }
             return;
         }
-        if self.has_widget(Widget::Recent) {
-            self.recents = apps::recent_files();
+        if !self.dirty {
+            if let Some(cfg) = Config::reload_if_edited() {
+                self.set_config(cfg);
+            }
         }
         self.scroll2 = 0.0;
         self.hist_idx = None;
-        if self.has_widget(Widget::Drives) {
-            self.drives = sysinfo::drives();
-        }
-        if self.has_widget(Widget::Folder) {
-            self.downloads = apps::folder_recent(true, 6);
-        }
-        if self.usage_at.map(|t| t.elapsed().as_secs() > 300).unwrap_or(true) {
-            self.usage = apps::usage();
+        let usage = self.usage_at.map(|t| t.elapsed().as_secs() > 300).unwrap_or(true);
+        if usage {
             self.usage_at = Some(Instant::now());
-            self.rebuild_groups();
         }
-        if self.has_widget(Widget::OpenWindows) {
-            self.wins = wins::enumerate();
-            for w in &self.wins {
-                self.seen.entry(w.hwnd).or_insert_with(|| w.exe.clone());
-            }
+        self.pending.push(Pending::GatherLists(Wanted {
+            recents: self.has_widget(Widget::Recent),
+            drives: self.has_widget(Widget::Drives),
+            downloads: self.has_widget(Widget::Folder),
+            usage,
+        }));
+        // Search offers the open windows too.
+        self.wins = wins::enumerate();
+        for w in &self.wins {
+            self.seen.entry(w.hwnd).or_insert_with(|| w.exe.clone());
         }
         let stale = |t: Option<Instant>, secs: u64| t.map(|t| t.elapsed().as_secs() > secs).unwrap_or(true);
         if self.has_widget(Widget::News) && !self.news_loading && stale(self.news_at, 1800) {
@@ -755,7 +847,7 @@ impl App {
             self.pending.push(Pending::RefreshFiles);
         }
         // Pick up apps installed or removed since the last look.
-        if !self.apps.is_empty() && stale(self.apps_at, 120) {
+        if stale(self.apps_at, 120) {
             self.apps_at = Some(Instant::now());
             self.pending.push(Pending::RefreshApps);
         }
@@ -764,16 +856,88 @@ impl App {
     pub fn on_hide(&mut self) {
         self.open = false;
         self.tick();
-        if self.dirty {
-            self.cfg.save();
-            self.dirty = false;
+        self.save_if_dirty();
+        // Every file ever listed leaves an icon behind; start over now and then.
+        if self.icons.len() > 600 {
+            self.icons.clear();
+            self.icon_pending.clear();
         }
+    }
+
+    /// Stays dirty when the file could not be written, to try again later.
+    pub fn save_if_dirty(&mut self) {
+        if self.dirty {
+            self.dirty = !self.cfg.save();
+        }
+    }
+
+    pub fn set_lists(&mut self, l: Lists) {
+        if let Some(v) = l.recents {
+            self.recents = v;
+        }
+        if let Some(v) = l.drives {
+            self.drives = v;
+        }
+        if let Some(v) = l.downloads {
+            self.downloads = v;
+        }
+        if let Some(v) = l.usage {
+            self.usage = v;
+            self.rebuild_groups();
+        }
+    }
+
+    /// Takes over settings that were edited outside the program.
+    fn set_config(&mut self, cfg: Config) {
+        self.cfg = cfg;
+        self.notes.set(&self.cfg.notes);
+        self.page = self.page.min(self.cfg.pages.len().saturating_sub(1));
+        self.news.clear();
+        self.news_at = None;
+        self.news_loading = false;
+        self.card_h.clear();
+        self.refresh_theme();
+        self.rebuild_groups();
+        self.pending.extend([Pending::HookChanged, Pending::TaskbarChanged, Pending::Relayout]);
+    }
+
+    /// Icons are fetched for one size; a different size needs new ones.
+    pub fn set_icon_px(&mut self, px: i32) {
+        if self.icon_px != px {
+            self.icon_px = px;
+            self.icons.clear();
+            self.icon_pending.clear();
+        }
+    }
+
+    /// Applies a preset, an imported layout or the defaults, keeping the old
+    /// layout for "Undo".
+    pub fn replace_layout(&mut self, l: Layout) {
+        self.undo = Some(self.cfg.layout());
+        self.use_layout(l);
+    }
+
+    fn use_layout(&mut self, l: Layout) {
+        if l.news_url != self.cfg.news_url {
+            self.news.clear();
+            self.news_at = None;
+            self.news_loading = l.pages.iter().any(|p| p.widgets.contains(&Widget::News));
+            if self.news_loading {
+                self.pending.push(Pending::FetchNews);
+            }
+        }
+        self.cfg.apply_layout(l);
+        self.page = 0;
+        self.scroll = 0.0;
+        self.layout_changed();
+        self.pending.push(Pending::TaskbarChanged);
     }
 
     /// Tells the stats thread what to measure. Sampling never runs on the UI
     /// thread: some sources (GPU counters, the graphics driver, WMI) can stall
     /// for seconds, for example right after the PC wakes from sleep.
     pub fn tick(&mut self) {
+        self.watch_wifi();
         let active = self.open || self.island_on;
         let mut want = 0u8;
         if active {
@@ -826,6 +990,11 @@ impl App {
     }
 
     pub fn set_apps(&mut self, mut apps: Vec<AppEntry>) {
+        if apps.is_empty() {
+            // The shell was not ready: keep what we have, ask again next time.
+            self.apps_at = None;
+            return;
+        }
         self.apps_at = Some(Instant::now());
         if self.demo {
             apps.retain(|a| DEMO_APPS.iter().any(|d| a.name.eq_ignore_ascii_case(d)));
@@ -859,6 +1028,18 @@ impl App {
         }
     }
 
+    /// Headlines from `url`, which may no longer be the chosen feed.
+    pub fn set_news(&mut self, url: &str, items: Vec<NewsItem>) {
+        if url != self.cfg.news_url {
+            return;
+        }
+        self.news_loading = false;
+        if !items.is_empty() {
+            self.news = items;
+            self.news_at = Some(Instant::now());
+        }
+    }
+
     pub fn set_icon(&mut self, g: &mut Gfx, d: IconData) {
         self.icon_pending.remove(&d.key);
         let bmp = g.bitmap_from_bgra(d.w, d.h, &d.bgra);
@@ -879,7 +1060,7 @@ impl App {
     }
 
     pub fn add_widget(&mut self, page: usize, w: Widget) {
-        if let Some(p) = self.cfg.pages.get_mut(page) {
+        if let Some(p) = self.cfg.pages.get_mut(page).filter(|p| p.widgets.len() < MAX_WIDGETS) {
             p.widgets.push(w);
             self.dirty = true;
         }
@@ -942,7 +1123,7 @@ impl App {
     fn update_results(&mut self) {
         self.results.clear();
         let raw = self.search.text.trim().to_string();
-        let q = raw.to_lowercase();
+        let q = fold(&raw);
         if q.is_empty() {
             return;
         }
@@ -971,6 +1152,12 @@ impl App {
             }
         }
 
+        if let Some((result, whole)) = units::convert(&q) {
+            let mut it = item(result.clone(), format!("{whole}   ·   Enter copies the result"), None, G_CALC, Act::Copy(result), "Conversion");
+            it.hl = (0, 0);
+            self.results.push(it);
+        }
+
         // A web address or an existing path opens directly.
         let has_scheme = q.starts_with("http://") || q.starts_with("https://");
         let tlds = [".com", ".org", ".net", ".io", ".dev", ".gov", ".edu", ".co", ".ai", ".app"];
@@ -982,7 +1169,8 @@ impl App {
             it.hl = (0, 0);
             self.results.push(it);
         }
-        if raw.len() >= 3 && raw.as_bytes()[1] == b':' && std::path::Path::new(&raw).exists() {
+        // Not checked on network drives: a disconnected one can hang for seconds.
+        if raw.len() >= 3 && raw.as_bytes()[1] == b':' && sysinfo::is_local(&raw) && std::path::Path::new(&raw).exists() {
             self.results.push(item(raw.clone(), "Open this location".into(), Some(raw.clone()), G_FOLDER, Act::Open(raw.clone()), "Files"));
         }
 
@@ -1000,10 +1188,26 @@ impl App {
         }
 
         if q.chars().count() >= 2 {
+            // Windows that are already open, by title or program name.
+            let mut open: Vec<(i32, usize)> = self
+                .wins
+                .iter()
+                .enumerate()
+                .filter_map(|(i, w)| {
+                    let by_title = apps::score(&fold(&w.title), &q);
+                    by_title.max(apps::score(&fold(&wins::display_name(&w.exe)), &q)).map(|s| (s, i))
+                })
+                .collect();
+            open.sort_by(|a, b| b.0.cmp(&a.0));
+            for (_, i) in open.into_iter().take(3) {
+                let w = &self.wins[i];
+                self.results.push(item(w.title.clone(), "Switch to this window".into(), Some(w.exe.clone()), G_APPS, Act::Window(w.hwnd), "Open windows"));
+            }
+
             let mut pages: Vec<(i32, usize)> = SETTINGS_PAGES
                 .iter()
                 .enumerate()
-                .filter_map(|(i, p)| apps::score(&p.0.to_lowercase(), &q).map(|s| (s, i)))
+                .filter_map(|(i, p)| apps::score(&fold(p.0), &q).map(|s| (s, i)))
                 .collect();
             pages.sort_by(|a, b| b.0.cmp(&a.0));
             for (_, i) in pages.into_iter().take(4) {
@@ -1160,7 +1364,15 @@ impl App {
         true
     }
 
+    /// What was being typed in is going off screen: the keyboard returns to
+    /// the search box, so nothing is typed into a field nobody can see.
+    fn leave_field(&mut self) {
+        self.focus = Focus::Search;
+        self.gname_fresh = false;
+    }
+
     fn switch_page(&mut self, delta: i32) {
+        self.leave_field();
         let n = self.cfg.pages.len() as i32;
         if n > 0 {
             self.page = (self.page as i32 + delta).rem_euclid(n) as usize;
@@ -1413,6 +1625,7 @@ impl App {
                 self.pending.push(Pending::Hide);
             }
             Act::Cmd(Cmd::Customize) | Act::Customize => {
+                self.leave_field();
                 self.search.clear();
                 self.results.clear();
                 self.view = View::Settings;
@@ -1425,14 +1638,17 @@ impl App {
             Act::PagePrev => self.switch_page(-1),
             Act::PageNext => self.switch_page(1),
             Act::PageGo(i) => {
+                self.leave_field();
                 self.page = i.min(self.cfg.pages.len().saturating_sub(1));
                 self.scroll = 0.0;
             }
             Act::AllApps => {
+                self.leave_field();
                 self.view = View::AllApps;
                 self.scroll = 0.0;
             }
             Act::Home => {
+                self.leave_field();
                 self.view = View::Home;
                 self.scroll = 0.0;
             }
@@ -1477,6 +1693,7 @@ impl App {
                     Tog::Seconds => self.cfg.show_seconds = !self.cfg.show_seconds,
                     Tog::H24 => self.cfg.clock_24h = !self.cfg.clock_24h,
                     Tog::TaskbarInfo => self.cfg.taskbar_info = !self.cfg.taskbar_info,
+                    Tog::TaskbarWifi => self.cfg.taskbar_wifi = !self.cfg.taskbar_wifi,
                     Tog::StartButton => {
                         self.cfg.hook_start_button = !self.cfg.hook_start_button;
                         self.pending.push(Pending::TaskbarChanged);
@@ -1525,10 +1742,11 @@ impl App {
             }
             Act::Export => self.pending.push(Pending::Export),
             Act::Import => self.pending.push(Pending::Import),
-            Act::Reset => {
-                self.cfg.apply_layout(Config::default().layout());
-                self.page = 0;
-                self.layout_changed();
+            Act::Reset => self.replace_layout(Config::default().layout()),
+            Act::Undo => {
+                if let Some(l) = self.undo.take() {
+                    self.use_layout(l);
+                }
             }
             Act::Workspace(i) => self.launch_workspace(i),
             Act::Window(h) => {
@@ -1542,16 +1760,11 @@ impl App {
             }
             Act::Preset(i) => {
                 if let Some((_, layout)) = presets().into_iter().nth(i) {
-                    self.cfg.apply_layout(layout);
-                    self.page = 0;
-                    self.scroll = 0.0;
-                    self.layout_changed();
-                    self.pending.push(Pending::TaskbarChanged);
+                    self.replace_layout(layout);
                 }
             }
             Act::OpenConfig => {
-                self.cfg.save();
-                self.dirty = false;
+                self.dirty = !self.cfg.save();
                 self.launch(Config::path().to_string_lossy().into_owned());
             }
         }
@@ -1782,11 +1995,13 @@ impl App {
         }
         g.push_clip(r);
         if let Some(l) = g.layout(&text, st, if multi { r.w } else { 4000.0 }, r.h) {
-            g.draw_layout(r.x, r.y, &l, t.fg);
-            if self.focus == which {
-                let (cx, cy, ch) = Gfx::caret_pos(&l, caret);
+            let caret = (self.focus == which).then(|| Gfx::caret_pos(&l, caret));
+            // Longer than the box: slide it so that the caret stays in view.
+            let dx = caret.filter(|_| !multi).map(|c| (c.0 + 3.0 - r.w).max(0.0)).unwrap_or(0.0);
+            g.draw_layout(r.x - dx, r.y, &l, t.fg);
+            if let Some((cx, cy, ch)) = caret {
                 let ch = if ch > 0.0 { ch } else { st.size * 1.3 };
-                g.fill_rect(Rect::new(r.x + cx, r.y + cy + 1.0, 1.6, ch - 2.0), t.accent);
+                g.fill_rect(Rect::new(r.x + cx - dx, r.y + cy + 1.0, 1.6, ch - 2.0), t.accent);
             }
         }
         g.pop_clip();
@@ -2039,7 +2254,7 @@ impl App {
                 let mut yy = y + 24.0;
                 for it in items {
                     let r = Rect::new(x - 8.0, yy, width + 16.0, 46.0);
-                    let hot = if it.link.starts_with("http") { self.hit(r, Act::Open(it.link.clone())) } else { false };
+                    let hot = if news::is_web(&it.link) { self.hit(r, Act::Open(it.link.clone())) } else { false };
                     if hot {
                         g.fill_rr(r, 8.0, t.card.a(0.08));
                     }
@@ -2262,6 +2477,44 @@ impl App {
                 }
                 yy - y - 2.0
             }
+            Widget::Wifi => {
+                let r = Rect::new(x, y, width, 60.0);
+                let page = self.router_page();
+                let hot = page.map(|p| self.hit(r, Act::Open(p))).unwrap_or(false);
+                let lit = self.wifi_lit();
+                let (fg, dim) = match lit {
+                    Some(_) => (Color::rgb(0xffffff), Color::rgb(0xffffff).a(0.9)),
+                    None => (t.fg, t.dim),
+                };
+                g.fill_rr(r, 10.0, lit.unwrap_or(t.card.a(if hot { 0.11 } else { 0.06 })));
+                g.text("\u{E701}", Rect::new(x + 14.0, y, 34.0, r.h), ts(22.0).icon(), if lit.is_some() { fg } else { t.accent });
+                let (value, state) = match self.wifi.status {
+                    wifi::Status::Off => ("–".to_string(), "This PC is not on Wi-Fi".to_string()),
+                    wifi::Status::Counting => ("…".to_string(), "Counting…".to_string()),
+                    wifi::Status::Count(1) => ("1".to_string(), "Only this PC".to_string()),
+                    wifi::Status::Count(n) => (n.to_string(), format!("This PC and {} more", n - 1)),
+                };
+                let note = if hot {
+                    "Click to open the router page".to_string()
+                } else if self.wifi_note.is_empty() || self.wifi.status == wifi::Status::Off {
+                    state
+                } else {
+                    self.wifi_note.clone()
+                };
+                let vw = 60.0;
+                let tw = width - 54.0 - vw - 14.0;
+                g.text("Wi-Fi devices", Rect::new(x + 54.0, y + 10.0, tw, 20.0), ts(14.0).semi(), fg);
+                g.text(&note, Rect::new(x + 54.0, y + 30.0, tw, 18.0), ts(12.0), dim);
+                g.text(&value, Rect::new(r.right() - vw - 14.0, y, vw, r.h), ts(28.0).semi().right(), fg);
+                if self.wifi.names.is_empty() {
+                    return r.h;
+                }
+                let names = self.wifi.names.join("  ·  ");
+                let st = ts(12.0).wrap();
+                let h = g.measure(&names, st, width - 16.0).1.min(50.0);
+                g.text(&names, Rect::new(x + 8.0, r.bottom() + 8.0, width - 16.0, h), st, t.dim);
+                r.h + 8.0 + h
+            }
             Widget::Run => {
                 g.text("RUN", Rect::new(x, y, width, 18.0), ts(11.5).semi(), t.dim);
                 let r = Rect::new(x, y + 22.0, width, 38.0);
@@ -2333,9 +2586,10 @@ impl App {
                     let r = Rect::new(x - 8.0, yy, width + 16.0, 44.0);
                     let hot = self.hit(r, Act::Workspace(i));
                     g.fill_rr(r, 8.0, t.card.a(if hot { 0.13 } else { 0.06 }));
-                    let icons = ws.apps.len().min(((width * 0.5) / 30.0) as usize);
+                    let ids = self.group_apps(i).unwrap_or_default();
+                    let icons = ids.len().min(((width * 0.5) / 30.0) as usize);
                     g.text(&ws.name, Rect::new(x + 6.0, yy, width - 12.0 - icons as f32 * 30.0, 44.0), ts(14.0).semi(), t.fg);
-                    for (k, id) in ws.apps.iter().take(icons).enumerate() {
+                    for (k, id) in ids.iter().take(icons).enumerate() {
                         self.draw_icon(g, id, Rect::new(x + width - 26.0 - k as f32 * 30.0, yy + 10.0, 24.0, 24.0));
                     }
                     yy += 48.0;
@@ -2585,12 +2839,12 @@ impl App {
 
     /// Cities whose name or country contains the search text, as indexes into CITIES.
     fn city_matches(&self) -> Vec<usize> {
-        let q = self.search.text.trim().to_lowercase();
+        let q = fold(self.search.text.trim());
         CITIES
             .iter()
             .enumerate()
             .filter(|(_, (city, country, _))| {
-                q.is_empty() || city.to_lowercase().contains(&q) || country.to_lowercase().contains(&q)
+                q.is_empty() || fold(city).contains(&q) || fold(country).contains(&q)
             })
             .map(|(i, _)| i)
             .collect()
@@ -2701,7 +2955,7 @@ impl App {
             t.dim,
         );
         let head = 70.0;
-        let q = self.search.text.trim().to_lowercase();
+        let q = fold(self.search.text.trim());
         let list: Vec<(String, String)> = self
             .apps
             .iter()
@@ -2952,8 +3206,9 @@ impl App {
         ]);
         y += row + 6.0;
 
-        let toggles: [(&str, Tog, bool); 6] = [
+        let toggles: [(&str, Tog, bool); 7] = [
             ("Show speed and folders on the taskbar", Tog::TaskbarInfo, self.cfg.taskbar_info),
+            ("Show the number of Wi-Fi devices there too", Tog::TaskbarWifi, self.cfg.taskbar_wifi),
             ("Open with the Windows key", Tog::WinKey, self.cfg.hook_win_key),
             ("Open from the taskbar Start button", Tog::StartButton, self.cfg.hook_start_button),
             ("Start Orbit Start when I sign in", Tog::Autostart, self.cfg.autostart),
@@ -3034,6 +3289,10 @@ impl App {
             ("Reset layout", Act::Reset, false),
             ("Open settings file", Act::OpenConfig, false),
         ]);
+        if self.undo.is_some() {
+            y += 38.0;
+            self.pills(g, x, y, vec![("Undo the last layout change", Act::Undo, true)]);
+        }
         y += 48.0;
         g.text(
             &format!("Orbit Start {}   ·   github.com/msh2050/orbit-start", env!("CARGO_PKG_VERSION")),

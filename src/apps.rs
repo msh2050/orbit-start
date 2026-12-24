@@ -4,6 +4,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 
+use crate::text::fold;
+
 use windows::core::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -72,7 +74,7 @@ pub fn index_apps() -> Vec<AppEntry> {
             if name.is_empty() || rel.is_empty() {
                 continue;
             }
-            let lname = name.to_lowercase();
+            let lname = fold(&name);
             let lrel = rel.to_lowercase();
             let junk = lname.starts_with("uninstall")
                 || lname.contains("readme")
@@ -135,7 +137,7 @@ fn publishers() -> Vec<(String, String)> {
                 let mut sub = HKEY::default();
                 if RegOpenKeyExW(key, PCWSTR(name.as_ptr()), None, KEY_READ, &mut sub) == ERROR_SUCCESS {
                     if let (Some(n), Some(p)) = (read(sub, "DisplayName"), read(sub, "Publisher")) {
-                        out.push((n.to_lowercase(), p));
+                        out.push((fold(&n), p));
                     }
                     let _ = RegCloseKey(sub);
                 }
@@ -189,7 +191,7 @@ fn walk(dir: &Path, depth: u32, out: &mut Vec<FileEntry>) {
                 walk(&e.path(), depth - 1, out);
             }
         }
-        out.push(FileEntry { lname: name.to_lowercase(), name, path: e.path().to_string_lossy().into_owned() });
+        out.push(FileEntry { lname: fold(&name), name, path: e.path().to_string_lossy().into_owned() });
         if out.len() >= 30000 {
             return;
         }
@@ -230,7 +232,7 @@ pub fn recent_files() -> Vec<FileEntry> {
         .take(8)
         .map(|(_, p)| {
             let name = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-            FileEntry { lname: name.to_lowercase(), name, path: p.to_string_lossy().into_owned() }
+            FileEntry { lname: fold(&name), name, path: p.to_string_lossy().into_owned() }
         })
         .collect()
 }
@@ -315,7 +317,7 @@ pub fn folder_recent(downloads: bool, n: usize) -> Vec<FileEntry> {
         .take(n)
         .map(|(_, p)| {
             let name = p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-            FileEntry { lname: name.to_lowercase(), name, path: p.to_string_lossy().into_owned() }
+            FileEntry { lname: fold(&name), name, path: p.to_string_lossy().into_owned() }
         })
         .collect()
 }
