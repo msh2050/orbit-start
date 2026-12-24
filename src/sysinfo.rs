@@ -575,6 +575,43 @@ pub fn set_autostart(on: bool) {
 mod tests {
     use super::*;
 
+    /// What each source costs on this PC: `cargo test cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn cost() {
+        use windows::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+        let cpu = || unsafe {
+            let (mut a, mut b, mut k, mut u) = Default::default();
+            GetThreadTimes(GetCurrentThread(), &mut a, &mut b, &mut k, &mut u).unwrap();
+            (ft(k) + ft(u)) as f64 / 10_000.0
+        };
+        let time = |name: &str, f: &mut dyn FnMut()| {
+            let (t, c) = (Instant::now(), cpu());
+            for _ in 0..4 {
+                f();
+                std::thread::sleep(std::time::Duration::from_millis(1000));
+            }
+            println!("{name:<14} {:>7.1} ms, {:>6.1} ms of it on the processor", t.elapsed().as_secs_f64() * 250.0 - 1000.0, (cpu() - c) / 4.0);
+        };
+        unsafe {
+            use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let gpu = Counter::open(w!("\\GPU Engine(*engtype_3D)\\Utilization Percentage")).unwrap();
+            time("gpu engine", &mut || _ = gpu.read());
+            let net = Counter::open(w!("\\Network Interface(*)\\Bytes Received/sec")).unwrap();
+            time("network", &mut || _ = net.read());
+        }
+        let dev = crate::sensors::Gpu::open().unwrap();
+        time("vram", &mut || _ = dev.vram_used());
+        time("gpu temp", &mut || _ = dev.temperature());
+        time("cpu temp", &mut || _ = crate::sensors::helper_cpu_temp());
+        let mut lhm = crate::sensors::Lhm::new();
+        time("lhm", &mut || _ = lhm.read());
+        let mut s = Sampler::new();
+        time("cpu, memory", &mut || _ = s.sample(false, false, false));
+        time("everything", &mut || _ = s.sample(true, true, true));
+    }
+
     #[test]
     fn calendar_math() {
         assert_eq!(days_from_civil(1970, 1, 1), 0);

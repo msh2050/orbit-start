@@ -244,3 +244,31 @@ pub fn worker(rx: Receiver<()>) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What one look at the taskbar costs: `cargo test cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn cost() {
+        use windows::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+        let ms = |f: FILETIME| (((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64) as f64 / 10_000.0;
+        unsafe {
+            let cpu = || {
+                let (mut a, mut b, mut k, mut u) = Default::default();
+                GetThreadTimes(GetCurrentThread(), &mut a, &mut b, &mut k, &mut u).unwrap();
+                ms(k) + ms(u)
+            };
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).unwrap();
+            let tray = tray_window().unwrap();
+            for _ in 0..3 {
+                let (t, c) = (std::time::Instant::now(), cpu());
+                let (start, all) = buttons(&uia, tray);
+                println!("{} buttons, start {}: {} ms, {:.0} ms of it on the processor", all.len(), start.is_some(), t.elapsed().as_millis(), cpu() - c);
+            }
+        }
+    }
+}

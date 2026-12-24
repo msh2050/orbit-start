@@ -477,6 +477,17 @@ pub fn watch(on: bool) {
     }
 }
 
+/// Waits the full time, or until `on` no longer holds. Being unparked is not
+/// enough to stop: the scoped threads of a pass do that to this thread as they
+/// finish, and without this check one pass would start right after the other.
+fn rest(time: Duration, on: impl Fn() -> bool) {
+    let start = Instant::now();
+    while on() {
+        let Some(left) = time.checked_sub(start.elapsed()).filter(|d| !d.is_zero()) else { return };
+        thread::park_timeout(left);
+    }
+}
+
 /// Runs for the life of the program and reports whatever changed.
 pub fn worker(report: impl Fn(Update)) {
     let _ = WORKER.set(thread::current());
@@ -519,7 +530,9 @@ pub fn worker(report: impl Fn(Update)) {
             last = Update { change: None, who: None, ..update.clone() };
             report(update);
         }
-        thread::park_timeout(TICK);
+        #[cfg(test)]
+        tests::PASSES.fetch_add(1, Ordering::Relaxed);
+        rest(TICK, || WATCH.load(Ordering::Relaxed));
     }
 }
 
@@ -639,6 +652,60 @@ mod tests {
         assert_eq!(name_in(&answer(7, &[0xc0, at]), 7), None);
     }
 
+    /// How often the worker looked at the network.
+    pub static PASSES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+    #[test]
+    fn finished_helper_threads_do_not_cut_the_rest_short() {
+        let t = Instant::now();
+        thread::current().unpark();
+        rest(Duration::from_millis(120), || true);
+        assert!(t.elapsed() >= Duration::from_millis(120));
+        // Switched off: no waiting at all.
+        rest(Duration::from_secs(60), || false);
+        assert!(t.elapsed() < Duration::from_secs(5));
+    }
+
+    /// What each step costs: `cargo test cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn cost() {
+        use windows::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+        let cpu = || unsafe {
+            let (mut a, mut b, mut k, mut u) = Default::default();
+            GetThreadTimes(GetCurrentThread(), &mut a, &mut b, &mut k, &mut u).unwrap();
+            let ms = |f: windows::Win32::Foundation::FILETIME| {
+                (((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64) as f64 / 10_000.0
+            };
+            ms(k) + ms(u)
+        };
+        let time = |name: &str, f: &mut dyn FnMut()| {
+            let (t, c) = (Instant::now(), cpu());
+            f();
+            println!("{name:<12} {:>5} ms, {:>5.0} ms of it on the processor", t.elapsed().as_millis(), cpu() - c);
+        };
+        let net = wifi_net().expect("not on Wi-Fi");
+        time("adapters", &mut || _ = wifi_net());
+        time("neighbors", &mut || _ = neighbors(&net));
+        let s = UdpSocket::bind((net.ip, 0)).unwrap();
+        for _ in 0..2 {
+            time("sweep of 42", &mut || {
+                for a in net.hosts().into_iter().step_by(PASS_TICKS) {
+                    let _ = s.send_to(&[0], (a, 9));
+                }
+            });
+        }
+        let clock = Instant::now();
+        let mut s = Scanner::new(net, clock.elapsed());
+        for _ in 0..3 {
+            time("first ticks", &mut || _ = s.tick(&clock));
+        }
+        s.tracker.count = Some(1);
+        for _ in 0..3 {
+            time("later ticks", &mut || _ = s.tick(&clock));
+        }
+    }
+
     /// The whole watcher on the real network, printing what it reports.
     #[test]
     #[ignore]
@@ -648,6 +715,9 @@ mod tests {
         thread::sleep(Duration::from_secs(2));
         watch(true);
         thread::sleep(Duration::from_secs(32));
+        let passes = PASSES.load(Ordering::Relaxed);
+        println!("{passes} passes in 32 s");
+        assert!(passes <= 8, "the worker does not rest");
     }
 
     /// Counts on the real network: `cargo test live -- --ignored --nocapture`.
@@ -657,7 +727,8 @@ mod tests {
         let clock = Instant::now();
         let net = wifi_net().expect("not on Wi-Fi");
         let mut s = Scanner::new(net, clock.elapsed());
-        while clock.elapsed() < Duration::from_secs(45) {
+        let secs = std::env::var("SECONDS_TO_WATCH").ok().and_then(|v| v.parse().ok()).unwrap_or(45);
+        while clock.elapsed() < Duration::from_secs(secs) {
             let t = Instant::now();
             let change = s.tick(&clock);
             let quiet: Vec<u64> = s.tracker.devices.iter().map(|d| (clock.elapsed() - d.seen).as_secs()).collect();
