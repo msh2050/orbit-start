@@ -23,8 +23,8 @@ app groups, notes, a calculator, a command box) and lets you change almost
 everything about how it looks.
 
 It is drawn directly with Direct2D and DirectComposition, with no web view and
-no UI framework, so it stays small: about **35 MB of memory while closed**
-(2 MB of it resident) and **no CPU at all** when the taskbar extras and the
+no UI framework, so it stays small: about **50 MB of memory** with the taskbar
+extras on, and **no CPU at all** while closed when the taskbar extras and the
 Wi-Fi widget are off.
 
 ## Features
@@ -109,13 +109,15 @@ Wi-Fi widget are off.
 | Compact layout, light theme | Two pane, wine theme |
 | <img src="docs/screenshots/calc.png" alt="Inline maths"> | <img src="docs/screenshots/customize.png" alt="Customize"> |
 | Inline maths in search | Customize, changes apply instantly |
+| <img src="docs/screenshots/search-arabic.png" alt="Arabic letters finding Word"> | <img src="docs/screenshots/frequent.png" alt="Wi-Fi devices, pinned and frequently used apps"> |
+| `صخقي`, typed with the wrong keyboard language, finds Word | Wi-Fi devices, pinned and frequently used apps |
 
 Taskbar islands:
 
-<img src="docs/screenshots/taskbar-island.png" alt="Taskbar islands with network speed, CPU, memory and folder buttons">
+<img src="docs/screenshots/taskbar-island.png" alt="Taskbar islands with network speed, CPU, memory, Wi-Fi devices and folder buttons">
 
 <sub>Screenshots are taken with the built-in `--demo` mode, which shows a made-up
-user, files and drives.</sub>
+user, files, drives and Wi-Fi devices.</sub>
 
 ## Install
 

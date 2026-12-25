@@ -70,8 +70,10 @@ const DEMO_APPS: [&str; 34] = [
     "Firefox", "Google Chrome", "Microsoft Teams", "Weather", "Sound Recorder", "Character Map", "Registry Editor",
     "Windows Security", "Remote Desktop Connection", "Microsoft To Do",
 ];
-const DEMO_USAGE: [&str; 8] =
-    ["Microsoft Edge", "Visual Studio Code", "Terminal", "File Explorer", "Outlook", "Word", "Photos", "Snipping Tool"];
+const DEMO_USAGE: [&str; 12] = [
+    "Microsoft Edge", "Visual Studio Code", "Terminal", "File Explorer", "Word", "Photos", "Snipping Tool", "Excel",
+    "Firefox", "PowerPoint", "Google Chrome", "OneNote",
+];
 
 trait PairOr {
     fn unwrap_or_default_pair(self, c: Color) -> (String, Color);
@@ -645,6 +647,10 @@ impl App {
         self.demo = true;
         self.user = "Alex Morgan".into();
         self.avatar = None;
+        // A local clock next to other cities would give away the time zone.
+        if let Some(c) = self.cfg.world_clocks.first_mut() {
+            *c = WorldClock { label: "Paris".into(), tz: "Romance Standard Time".into() };
+        }
         self.usage_at = Some(Instant::now());
         self.files_at = Some(Instant::now());
         self.notes.set("Team sync at 10:00\n- Review the roadmap draft\n- Send slides to design\n- Book flights for March");
@@ -658,7 +664,8 @@ impl App {
         // Real (empty) files in a temp folder, so the shell can give them proper icons.
         let dir = std::env::temp_dir().join("orbit-start-demo");
         let _ = std::fs::create_dir_all(dir.join("Holiday photos"));
-        let names = ["Project plan.docx", "Budget 2026.xlsx", "Holiday photos", "Quarterly review.pptx", "Invoice 0142.pdf", "Notes.txt"];
+        // (Types whose icon does not give away which programs this PC uses.)
+        let names = ["Project plan.xlsx", "Budget 2026.xlsx", "Holiday photos", "Quarterly review.pptx", "Invoice 0142.pdf", "Notes.txt"];
         let files: Vec<FileEntry> = names
             .iter()
             .map(|n| {
